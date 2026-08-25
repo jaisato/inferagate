@@ -9,6 +9,16 @@ created_by:
     name: "Claude Fable"
     version: "5"
     reasoning_effort: "high"
+
+implemented_by:
+  tool: "Claude Code"
+  model:
+    name: "Claude Fable"
+    version: "5"
+    reasoning_effort: "high"
+
+last_implementation_at: "2026-08-25T10:42:47Z"
+has_completed_all_phases: "false"
 ---
 
 # Gateway correctness and hardening
@@ -50,11 +60,11 @@ Public contracts:
 
 To-do:
 
-- [ ] Add startup validation in `load_prices_config()`: WARN when `prices.yaml` is missing/empty or the default price is 0.0 EUR (local models listed explicitly at 0.0 stay silent).
-- [ ] Implement per-key budget serialization in `AuthMiddleware`: an `asyncio.Lock` per `key_id` plus an in-memory pending-spend reservation counted alongside `monthly_spend_eur()` during the check; release/adjust the reservation when usage is recorded.
-- [ ] Create `tests/test_budget_enforcement.py` with the six cases listed in the public contracts.
-- [ ] Verify the changes in terms of typechecking, linting and tests using the project's verification command (`ruff check src tests scripts benchmarks && pytest -v`). Fix issues if any.
-- [ ] STOP. Present the changes to the user for review and suggest commit messages. Do NOT proceed to the next phase until the user explicitly asks.
+- [x] Add startup validation in `load_prices_config()`: WARN when `prices.yaml` is missing/empty or the default price is 0.0 EUR (local models listed explicitly at 0.0 stay silent).
+- [x] Implement per-key budget serialization in `AuthMiddleware`: an `asyncio.Lock` per `key_id` plus an in-memory pending-spend reservation counted alongside `monthly_spend_eur()` during the check; release/adjust the reservation when usage is recorded.
+- [x] Create `tests/test_budget_enforcement.py` with the six cases listed in the public contracts.
+- [x] Verify the changes in terms of typechecking, linting and tests using the project's verification command (`ruff check src tests scripts benchmarks && pytest -v`). Fix issues if any.
+- [x] STOP. Present the changes to the user for review and suggest commit messages. Do NOT proceed to the next phase until the user explicitly asks.
 
 ### Phase 2: Correct circuit breaker state machine
 
@@ -131,6 +141,6 @@ To-do:
 
 ## Next step
 
-Implement Phase 1: Reliable budget enforcement.
+Implement Phase 2: Correct circuit breaker state machine.
 
-Plan charged, budgets guarded, by 🐢 💨 (Turbotuga™, [Codely](https://codely.com)'s mascot).
+Budgets now under lock and key: 💶 🔒 < 🐢 💨 (Turbotuga™, [Codely](https://codely.com)'s mascot).
