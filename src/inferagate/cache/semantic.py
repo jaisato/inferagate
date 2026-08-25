@@ -38,8 +38,9 @@ class SemanticCache:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._enabled = settings.semantic_cache_enabled
-        self._embedder = None
-        self._client = None
+        # Any: dependencias opcionales (fastembed/qdrant) cargadas de forma lazy.
+        self._embedder: Any = None
+        self._client: Any = None
         self._ready = False
 
     @property

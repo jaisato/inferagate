@@ -1,0 +1,104 @@
+"""Capa de persistencia SQLAlchemy: API keys y registro de uso.
+
+Se usa el engine síncrono (SQLite en dev/tests, PostgreSQL en producción);
+las consultas desde el camino async se ejecutan en threadpool.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    create_engine,
+    func,
+    select,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+
+def _utcnow_naive() -> datetime:
+    """UTC naive: se almacena sin tzinfo para comparar de forma homogénea."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class ApiKey(Base):
+    """API key del gateway. Solo se guarda el hash SHA-256, nunca la clave."""
+
+    __tablename__ = "api_keys"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    key_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(120))
+    monthly_budget_eur: Mapped[float] = mapped_column(Float, default=10.0)
+    disabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Guardarraíles configurables por clave: off | mask | block (PII)
+    # y off | log | block (prompt injection).
+    pii_mode: Mapped[str] = mapped_column(String(8), default="mask")
+    injection_mode: Mapped[str] = mapped_column(String(8), default="log")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow_naive)
+
+
+class Usage(Base):
+    """Registro de uso por petición: tokens, coste, backend, latencia."""
+
+    __tablename__ = "usage"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    key_id: Mapped[int] = mapped_column(ForeignKey("api_keys.id"), index=True)
+    ts: Mapped[datetime] = mapped_column(DateTime, default=_utcnow_naive, index=True)
+    alias: Mapped[str] = mapped_column(String(64))
+    backend: Mapped[str] = mapped_column(String(64))
+    model: Mapped[str] = mapped_column(String(128))
+    tokens_in: Mapped[int] = mapped_column(Integer, default=0)
+    tokens_out: Mapped[int] = mapped_column(Integer, default=0)
+    cost_eur: Mapped[float] = mapped_column(Float, default=0.0)
+    latency_ms: Mapped[float] = mapped_column(Float, default=0.0)
+    cached: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Etiqueta A/B ("A" | "B" | None) para análisis posterior. TODO(jairo):
+    # informe automático de calidad/latencia por grupo A/B.
+    ab_group: Mapped[str | None] = mapped_column(String(4), nullable=True)
+
+
+def make_engine(database_url: str):
+    """Crea el engine. Para SQLite se permite uso multi-hilo (threadpool)."""
+    kwargs = {}
+    if database_url.startswith("sqlite"):
+        kwargs["connect_args"] = {"check_same_thread": False}
+    return create_engine(database_url, **kwargs)
+
+
+def make_session_factory(engine) -> sessionmaker[Session]:
+    return sessionmaker(bind=engine, expire_on_commit=False)
+
+
+def init_db(engine) -> None:
+    """Crea las tablas si no existen. Solo para dev y tests: en producción el
+    esquema se gestiona con Alembic (`make migrate` / `alembic upgrade head`)."""
+    Base.metadata.create_all(engine)
+
+
+def month_start(now: datetime | None = None) -> datetime:
+    """Inicio del mes natural en UTC (ventana del presupuesto mensual)."""
+    now = now or datetime.now(timezone.utc)
+    return datetime(now.year, now.month, 1, tzinfo=timezone.utc)
+
+
+def monthly_spend_eur(session: Session, key_id: int) -> float:
+    """Gasto acumulado del mes en curso para una API key."""
+    inicio = month_start().replace(tzinfo=None)  # columnas naive en SQLite
+    total = session.execute(
+        select(func.coalesce(func.sum(Usage.cost_eur), 0.0)).where(
+            Usage.key_id == key_id, Usage.ts >= inicio
+        )
+    ).scalar_one()
+    return float(total)

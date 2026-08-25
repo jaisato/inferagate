@@ -167,6 +167,7 @@ class Gateway:
                 )
                 if i < intentos - 1:
                     await asyncio.sleep(self.settings.retry_backoff_base * (2**i))
+        assert ultima is not None  # intentos >= 1: siempre hay una última excepción
         raise ultima  # agotados los reintentos de este backend
 
     def _guardrails(self, payload: dict[str, Any], auth: AuthContext) -> dict[str, Any]:
