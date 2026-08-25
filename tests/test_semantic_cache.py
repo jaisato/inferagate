@@ -1,0 +1,196 @@
+"""Caché semántica con dobles de fastembed y Qdrant: umbral, compatibilidad de
+parámetros, degradación sin dependencias y métrica de errores. No requiere el
+grupo opcional `semantic` instalado."""
+
+from __future__ import annotations
+
+import sys
+import types
+
+from prometheus_client import REGISTRY
+
+from inferagate.cache.exact import relevant_params
+from inferagate.cache.semantic import SemanticCache
+from inferagate.settings import Settings
+
+
+class EmbedderFalso:
+    """Doble de fastembed.TextEmbedding: vector fijo determinista."""
+
+    def __init__(self, model_name: str | None = None) -> None:
+        self.model_name = model_name
+
+    def embed(self, textos):
+        for _ in textos:
+            yield [1.0, 0.0]
+
+
+class HitFalso:
+    def __init__(self, score: float, payload: dict) -> None:
+        self.score = score
+        self.payload = payload
+
+
+class PuntoFalso:
+    def __init__(self, id, vector, payload) -> None:  # noqa: A002 - firma de qdrant
+        self.id = id
+        self.vector = vector
+        self.payload = payload
+
+
+class QdrantFalso:
+    """Doble de QdrantClient: búsqueda programable y upsert en memoria."""
+
+    instancias: list[QdrantFalso] = []
+
+    def __init__(self, url: str | None = None) -> None:
+        self.points: list[PuntoFalso] = []
+        self.search_hits: list[HitFalso] = []
+        self.search_error: Exception | None = None
+        self.upsert_error: Exception | None = None
+        self.search_kwargs: dict | None = None
+        QdrantFalso.instancias.append(self)
+
+    def collection_exists(self, name: str) -> bool:
+        return True
+
+    def create_collection(self, **kwargs) -> None:
+        pass
+
+    def search(self, **kwargs):
+        if self.search_error is not None:
+            raise self.search_error
+        self.search_kwargs = kwargs
+        umbral = kwargs.get("score_threshold", 0.0)
+        return [h for h in self.search_hits if h.score >= umbral]
+
+    def upsert(self, collection_name: str, points: list[PuntoFalso]) -> None:
+        if self.upsert_error is not None:
+            raise self.upsert_error
+        self.points.extend(points)
+
+
+MODELS_FALSO = types.SimpleNamespace(
+    VectorParams=lambda **kw: kw,
+    Distance=types.SimpleNamespace(COSINE="cosine"),
+    PointStruct=PuntoFalso,
+)
+
+
+def _instalar_fakes(monkeypatch) -> None:
+    QdrantFalso.instancias = []
+    monkeypatch.setitem(
+        sys.modules, "fastembed", types.SimpleNamespace(TextEmbedding=EmbedderFalso)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "qdrant_client",
+        types.SimpleNamespace(QdrantClient=QdrantFalso, models=MODELS_FALSO),
+    )
+
+
+def _cache_listo(monkeypatch) -> tuple[SemanticCache, QdrantFalso]:
+    _instalar_fakes(monkeypatch)
+    cache = SemanticCache(Settings(semantic_cache_enabled=True))
+    assert cache._ensure()
+    return cache, QdrantFalso.instancias[0]
+
+
+def _payload(contenido: str = "hola", **params) -> dict:
+    base: dict = {"messages": [{"role": "user", "content": contenido}]}
+    base.update(params)
+    return base
+
+
+def _metrica(result: str) -> float:
+    valor = REGISTRY.get_sample_value(
+        "inferagate_cache_events_total", {"cache": "semantic", "result": result}
+    )
+    return valor or 0.0
+
+
+def test_disabled_if_fastembed_missing(monkeypatch):
+    monkeypatch.setitem(sys.modules, "fastembed", None)  # import → ImportError
+    cache = SemanticCache(Settings(semantic_cache_enabled=True))
+    assert cache.lookup("model-a", _payload()) is None
+    assert not cache.enabled
+
+
+def test_disabled_if_qdrant_unreachable(monkeypatch):
+    class QdrantCaido:
+        def __init__(self, url: str | None = None) -> None:
+            raise ConnectionError("qdrant no responde")
+
+    monkeypatch.setitem(
+        sys.modules, "fastembed", types.SimpleNamespace(TextEmbedding=EmbedderFalso)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "qdrant_client",
+        types.SimpleNamespace(QdrantClient=QdrantCaido, models=MODELS_FALSO),
+    )
+    cache = SemanticCache(Settings(semantic_cache_enabled=True))
+    assert cache.lookup("model-a", _payload()) is None
+    assert not cache.enabled
+
+
+def test_lookup_returns_none_on_qdrant_error(monkeypatch):
+    cache, qdrant = _cache_listo(monkeypatch)
+    qdrant.search_error = RuntimeError("búsqueda rota")
+    antes = _metrica("error")
+    assert cache.lookup("model-a", _payload()) is None
+    assert cache.enabled  # error puntual: la caché sigue activa
+    assert _metrica("error") == antes + 1
+
+
+def test_hit_at_threshold(monkeypatch):
+    cache, qdrant = _cache_listo(monkeypatch)
+    payload = _payload("hola mundo", temperature=0.1)
+    entrada = {"response": {"id": "r1"}, "cost_eur": 0.4}
+    qdrant.search_hits = [
+        HitFalso(0.95, {"model": "model-a", "params": relevant_params(payload), "entry": entrada})
+    ]
+    antes = _metrica("hit")
+    assert cache.lookup("model-a", payload) == entrada
+    assert _metrica("hit") == antes + 1
+    # El umbral configurado (0.95 por defecto) viaja a la búsqueda.
+    assert qdrant.search_kwargs["score_threshold"] == 0.95
+
+
+def test_miss_below_threshold(monkeypatch):
+    cache, qdrant = _cache_listo(monkeypatch)
+    payload = _payload("hola mundo", temperature=0.1)
+    qdrant.search_hits = [
+        HitFalso(0.94, {"model": "model-a", "params": relevant_params(payload), "entry": {}})
+    ]
+    antes = _metrica("miss")
+    assert cache.lookup("model-a", payload) is None
+    assert _metrica("miss") == antes + 1
+
+
+def test_params_mismatch_returns_none(monkeypatch):
+    cache, qdrant = _cache_listo(monkeypatch)
+    almacenado = _payload("hola mundo", temperature=0.9)
+    consulta = _payload("hola mundo", temperature=0.1)
+    qdrant.search_hits = [
+        HitFalso(0.99, {"model": "model-a", "params": relevant_params(almacenado), "entry": {}})
+    ]
+    assert cache.lookup("model-a", consulta) is None
+
+
+def test_store_and_retrieve_entry(monkeypatch):
+    cache, qdrant = _cache_listo(monkeypatch)
+    payload = _payload("hola mundo", temperature=0.0)
+    entrada = {"response": {"id": "r1"}, "tokens_in": 7}
+    cache.store("model-a", payload, entrada)
+    assert len(qdrant.points) == 1
+    qdrant.search_hits = [HitFalso(1.0, qdrant.points[0].payload)]
+    assert cache.lookup("model-a", payload) == entrada
+
+
+def test_store_failure_increments_error_metric(monkeypatch):
+    cache, qdrant = _cache_listo(monkeypatch)
+    qdrant.upsert_error = RuntimeError("upsert roto")
+    antes = _metrica("error")
+    cache.store("model-a", _payload(), {"response": {}})  # no debe lanzar
+    assert _metrica("error") == antes + 1

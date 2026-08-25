@@ -17,7 +17,7 @@ implemented_by:
     version: "5"
     reasoning_effort: "high"
 
-last_implementation_at: "2026-08-25T12:05:56Z"
+last_implementation_at: "2026-08-25T12:10:11Z"
 has_completed_all_phases: "false"
 ---
 
@@ -115,11 +115,11 @@ Public contracts:
 
 To-do:
 
-- [ ] Add the `error` event to `CACHE_EVENTS` metric recording in the semantic cache's lookup/store exception handlers.
-- [ ] Create `tests/test_semantic_cache.py` with fakes for the embedder and the Qdrant client, covering the eight cases listed in the public contracts.
-- [ ] Create `tests/test_cache_failures.py` covering the exact cache degradation paths with a failing DummyRedis variant.
-- [ ] Verify the changes in terms of typechecking, linting and tests using the project's verification command (`ruff check src tests scripts benchmarks && pytest -v`). Fix issues if any.
-- [ ] STOP. Present the changes to the user for review and suggest commit messages. Do NOT proceed to the next phase until the user explicitly asks.
+- [x] Add the `error` event to `CACHE_EVENTS` metric recording in the semantic cache's lookup/store exception handlers.
+- [x] Create `tests/test_semantic_cache.py` with fakes for the embedder and the Qdrant client, covering the eight cases listed in the public contracts.
+- [x] Create `tests/test_cache_failures.py` covering the exact cache degradation paths with a failing DummyRedis variant.
+- [x] Verify the changes in terms of typechecking, linting and tests using the project's verification command (`ruff check src tests scripts benchmarks && pytest -v`). Fix issues if any.
+- [x] STOP. Present the changes to the user for review and suggest commit messages. Do NOT proceed to the next phase until the user explicitly asks.
 
 ### Phase 5: Spec and tooling hardening
 
@@ -141,6 +141,6 @@ To-do:
 
 ## Next step
 
-Implement Phase 4: Semantic cache tested and cache degradation observable.
+Implement Phase 5: Spec and tooling hardening.
 
-Every token counted, every stream closed: 🧮 ⚡ 💶 🔒 < 🐢 💨 (Turbotuga™, [Codely](https://codely.com)'s mascot).
+Caches watched, nothing fails in silence: 👁️ 🧮 ⚡ 💶 🔒 < 🐢 💨 (Turbotuga™, [Codely](https://codely.com)'s mascot).

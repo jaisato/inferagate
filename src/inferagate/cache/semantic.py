@@ -1,0 +1,143 @@
+"""Caché semántica: fastembed (embedding pequeño multilingüe) + Qdrant.
+
+Imports lazy: el módulo se puede importar sin `fastembed`/`qdrant-client`
+instalados (grupo opcional `semantic`); en ese caso la caché queda deshabilitada
+con un aviso. Diseño (ver ADR-0003):
+
+- Se embebe la conversación normalizada y se busca por similitud coseno con
+  umbral 0.95 (configurable).
+- Un hit solo es válido si los *parámetros relevantes* y el modelo real
+  coinciden exactamente con los de la entrada almacenada (compatibilidad).
+- Contadores hit/miss y ahorro € acumulado en métricas Prometheus.
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from typing import Any
+
+from inferagate.cache.exact import normalize_messages, relevant_params
+from inferagate.settings import Settings
+from inferagate.telemetry.metrics import CACHE_EVENTS, CACHE_SAVED_EUR
+
+logger = logging.getLogger("inferagate.cache.semantic")
+
+
+def conversation_text(payload: dict[str, Any]) -> str:
+    """Texto canónico de la conversación para embeber (roles + contenidos)."""
+    partes = [
+        f"{m['role']}: {m['content']}" for m in normalize_messages(payload.get("messages", []))
+    ]
+    return "\n".join(partes)
+
+
+class SemanticCache:
+    """Caché por similitud. Se instancia siempre; se activa si hay dependencias."""
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+        self._enabled = settings.semantic_cache_enabled
+        self._embedder = None
+        self._client = None
+        self._ready = False
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    def _ensure(self) -> bool:
+        """Inicialización perezosa de fastembed y Qdrant. False si no disponible."""
+        if not self._enabled:
+            return False
+        if self._ready:
+            return True
+        try:
+            from fastembed import TextEmbedding  # import lazy (grupo `semantic`)
+            from qdrant_client import QdrantClient, models
+        except ImportError:
+            logger.warning(
+                "caché semántica activada pero faltan dependencias; "
+                "instala `pip install inferagate[semantic]`"
+            )
+            self._enabled = False
+            return False
+        try:
+            self._embedder = TextEmbedding(model_name=self._settings.semantic_embedding_model)
+            self._client = QdrantClient(url=self._settings.qdrant_url)
+            dim = len(next(iter(self._embedder.embed(["dimensión"]))))
+            if not self._client.collection_exists(self._settings.semantic_collection):
+                self._client.create_collection(
+                    collection_name=self._settings.semantic_collection,
+                    vectors_config=models.VectorParams(
+                        size=dim, distance=models.Distance.COSINE
+                    ),
+                )
+            self._ready = True
+            return True
+        except Exception as exc:  # Qdrant caído → caché deshabilitada, gateway vivo
+            logger.warning("caché semántica no disponible", extra={"error": str(exc)})
+            self._enabled = False
+            return False
+
+    def _embed(self, texto: str) -> list[float]:
+        return list(next(iter(self._embedder.embed([texto]))))
+
+    def lookup(self, model_real: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        """Busca una respuesta compatible por similitud. None si miss."""
+        if not self._ensure():
+            return None
+        try:
+            vector = self._embed(conversation_text(payload))
+            hits = self._client.search(
+                collection_name=self._settings.semantic_collection,
+                query_vector=vector,
+                limit=3,
+                score_threshold=self._settings.semantic_cache_threshold,
+                with_payload=True,
+            )
+        except Exception as exc:
+            logger.warning("búsqueda semántica falló", extra={"error": str(exc)})
+            CACHE_EVENTS.labels(cache="semantic", result="error").inc()
+            return None
+        params = relevant_params(payload)
+        for hit in hits:
+            almacenado = hit.payload or {}
+            if (
+                almacenado.get("model") == model_real
+                and almacenado.get("params") == params
+            ):
+                CACHE_EVENTS.labels(cache="semantic", result="hit").inc()
+                return almacenado.get("entry")
+        CACHE_EVENTS.labels(cache="semantic", result="miss").inc()
+        return None
+
+    def store(self, model_real: str, payload: dict[str, Any], entry: dict[str, Any]) -> None:
+        """Guarda la respuesta con sus parámetros para el chequeo de compatibilidad."""
+        if not self._ensure():
+            return
+        from qdrant_client import models  # lazy
+
+        try:
+            self._client.upsert(
+                collection_name=self._settings.semantic_collection,
+                points=[
+                    models.PointStruct(
+                        id=str(uuid.uuid4()),
+                        vector=self._embed(conversation_text(payload)),
+                        payload={
+                            "model": model_real,
+                            "params": relevant_params(payload),
+                            "entry": entry,
+                        },
+                    )
+                ],
+            )
+        except Exception as exc:
+            logger.warning("no se pudo escribir en caché semántica", extra={"error": str(exc)})
+            CACHE_EVENTS.labels(cache="semantic", result="error").inc()
+
+    @staticmethod
+    def record_savings(eur: float) -> None:
+        if eur > 0:
+            CACHE_SAVED_EUR.inc(eur)
