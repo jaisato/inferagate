@@ -17,7 +17,7 @@ implemented_by:
     version: "5"
     reasoning_effort: "high"
 
-last_implementation_at: "2026-08-25T10:42:47Z"
+last_implementation_at: "2026-08-25T10:49:30Z"
 has_completed_all_phases: "false"
 ---
 
@@ -77,11 +77,11 @@ Public contracts:
 
 To-do:
 
-- [ ] Fix `record_success()` so the OPEN state is preserved when a non-probe success arrives; keep closing from HALF_OPEN (probe) and CLOSED.
-- [ ] Reset `_probe_in_flight` consistently in the new logic and keep the Prometheus gauge (`_publicar()`) in sync.
-- [ ] Create `tests/test_breaker_concurrency.py` with the five cases listed in the public contracts, using the injectable fake clock.
-- [ ] Verify the changes in terms of typechecking, linting and tests using the project's verification command (`ruff check src tests scripts benchmarks && pytest -v`). Fix issues if any.
-- [ ] STOP. Present the changes to the user for review and suggest commit messages. Do NOT proceed to the next phase until the user explicitly asks.
+- [x] Fix `record_success()` so the OPEN state is preserved when a non-probe success arrives; keep closing from HALF_OPEN (probe) and CLOSED.
+- [x] Reset `_probe_in_flight` consistently in the new logic and keep the Prometheus gauge (`_publicar()`) in sync.
+- [x] Create `tests/test_breaker_concurrency.py` with the five cases listed in the public contracts, using the injectable fake clock.
+- [x] Verify the changes in terms of typechecking, linting and tests using the project's verification command (`ruff check src tests scripts benchmarks && pytest -v`). Fix issues if any.
+- [x] STOP. Present the changes to the user for review and suggest commit messages. Do NOT proceed to the next phase until the user explicitly asks.
 
 ### Phase 3: Honest billing and streaming
 
@@ -141,6 +141,6 @@ To-do:
 
 ## Next step
 
-Implement Phase 2: Correct circuit breaker state machine.
+Implement Phase 3: Honest billing and streaming.
 
-Budgets now under lock and key: 💶 🔒 < 🐢 💨 (Turbotuga™, [Codely](https://codely.com)'s mascot).
+Circuits guarded, budgets locked: ⚡ 💶 🔒 < 🐢 💨 (Turbotuga™, [Codely](https://codely.com)'s mascot).
