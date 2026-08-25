@@ -47,12 +47,38 @@ def _error(status: int, mensaje: str, tipo: str, codigo: str) -> JSONResponse:
     )
 
 
-def _estimar_tokens(texto: str) -> int:
-    """Estimación burda (≈4 chars/token) cuando el backend no reporta usage.
+# Cache de encoders tiktoken por modelo; None = tiktoken ausente o modelo desconocido.
+_ENCODERS: dict[str, Any] = {}
 
-    TODO(jairo): usar el tokenizer real del modelo para una estimación exacta.
+
+def _encoder(modelo: str):
+    """Encoder tiktoken del modelo (cacheado), o None si no está disponible."""
+    if modelo in _ENCODERS:
+        return _ENCODERS[modelo]
+    encoder = None
+    try:
+        import tiktoken
+
+        try:
+            encoder = tiktoken.encoding_for_model(modelo)
+        except KeyError:
+            encoder = None  # modelo desconocido para tiktoken → heurística
+    except ImportError:
+        encoder = None  # grupo opcional `tokens` no instalado
+    _ENCODERS[modelo] = encoder
+    return encoder
+
+
+def estimate_tokens(text: str, model: str) -> int:
+    """Tokens del texto cuando el backend no reporta usage.
+
+    Usa tiktoken si está instalado y conoce el modelo; si no, la heurística
+    ≈4 chars/token de siempre.
     """
-    return max(1, len(texto) // 4)
+    encoder = _encoder(model)
+    if encoder is not None:
+        return max(1, len(encoder.encode(text)))
+    return max(1, len(text) // 4)
 
 
 class Gateway:
@@ -154,6 +180,9 @@ class Gateway:
 
     async def chat(self, payload: dict[str, Any], auth: AuthContext) -> Response:
         alias = str(payload.get("model", ""))
+        # Mensajes tal cual los envió el cliente: la estimación de tokens debe
+        # facturar lo recibido, no lo enmascarado por los guardarraíles.
+        mensajes_originales = list(payload.get("messages") or [])
         try:
             payload = self._guardrails(payload, auth)
             chain, ab_group = self.router.chain_for(alias)
@@ -168,7 +197,9 @@ class Gateway:
             )
 
         if payload.get("stream"):
-            return await self._chat_stream(alias, chain, ab_group, payload, auth)
+            return await self._chat_stream(
+                alias, chain, ab_group, payload, auth, mensajes_originales
+            )
         return await self._chat_no_stream(alias, chain, ab_group, payload, auth)
 
     async def _cache_lookup(
@@ -338,6 +369,7 @@ class Gateway:
         ab_group: str | None,
         payload: dict[str, Any],
         auth: AuthContext,
+        mensajes_originales: list[dict[str, Any]],
     ) -> Response:
         t0 = time.perf_counter()
         intentado = False
@@ -370,7 +402,7 @@ class Gateway:
             metrics.TTFT.labels(alias=alias, backend=backend.name).observe(ttft)
 
             generador = self._reenviar_stream(
-                alias, backend, ab_group, payload, auth, agen, primero, t0
+                alias, backend, ab_group, auth, agen, primero, t0, mensajes_originales
             )
             return EventSourceResponse(
                 generador,
@@ -396,23 +428,24 @@ class Gateway:
         alias: str,
         backend: BackendConfig,
         ab_group: str | None,
-        payload: dict[str, Any],
         auth: AuthContext,
         agen,
         primero: str,
         t0: float,
+        mensajes_originales: list[dict[str, Any]],
     ):
         """Reenvía los chunks SSE tal cual, acumulando usage/telemetría.
 
         Nota: una vez iniciado el stream ya no hay fallback posible; si el
-        backend se corta a mitad, el cliente ve el stream truncado (sin [DONE]).
+        backend se corta a mitad, el cliente recibe un chunk de error OpenAI
+        y la señal final [DONE] para poder distinguir el truncamiento.
         """
         uso: dict[str, int] | None = None
-        chars_out = 0
+        partes_out: list[str] = []
         ok = True
 
         def _procesar(chunk: str) -> None:
-            nonlocal uso, chars_out
+            nonlocal uso
             if chunk == "[DONE]":
                 return
             try:
@@ -425,7 +458,7 @@ class Gateway:
                 delta = eleccion.get("delta") or {}
                 contenido = delta.get("content")
                 if isinstance(contenido, str):
-                    chars_out += len(contenido)
+                    partes_out.append(contenido)
 
         try:
             _procesar(primero)
@@ -440,6 +473,17 @@ class Gateway:
             logger.error(
                 "stream interrumpido a mitad", extra={"backend": backend.name, "error": str(exc)}
             )
+            yield json.dumps(
+                {
+                    "error": {
+                        "message": f"Stream interrumpido por el backend {backend.name}.",
+                        "type": "upstream_error",
+                        "code": "stream_interrupted",
+                    }
+                },
+                ensure_ascii=False,
+            )
+            yield "[DONE]"
         finally:
             latencia = time.perf_counter() - t0
             if ok:
@@ -448,12 +492,12 @@ class Gateway:
                 tokens_in = int(uso.get("prompt_tokens", 0))
                 tokens_out = int(uso.get("completion_tokens", 0))
             else:
-                tokens_in = _estimar_tokens(
-                    " ".join(
-                        str(m.get("content", "")) for m in payload.get("messages", [])
-                    )
+                texto_entrada = " ".join(
+                    str(m.get("content", "")) for m in mensajes_originales
                 )
-                tokens_out = _estimar_tokens("x" * chars_out) if chars_out else 0
+                texto_salida = "".join(partes_out)
+                tokens_in = estimate_tokens(texto_entrada, backend.model)
+                tokens_out = estimate_tokens(texto_salida, backend.model) if texto_salida else 0
             coste = self.pricebook.cost_eur(backend.model, tokens_in, tokens_out)
             metrics.REQUEST_LATENCY.labels(alias=alias, backend=backend.name).observe(latencia)
             metrics.REQUESTS_TOTAL.labels(

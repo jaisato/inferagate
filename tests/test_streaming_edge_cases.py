@@ -1,0 +1,153 @@
+"""Facturación honesta y cortes a mitad de stream: estimación de tokens sobre
+los mensajes originales (pre-guardarraíles), tiktoken opcional y chunk de
+error + [DONE] cuando el backend se corta en pleno streaming."""
+
+from __future__ import annotations
+
+import json
+import sys
+import types
+
+import httpx
+import respx
+from httpx import Response
+
+from inferagate.api import openai_compat
+from inferagate.db import Usage
+from tests.conftest import crear_clave
+
+CHUNK_HOLA = (
+    b'data: {"id":"c1","object":"chat.completion.chunk","model":"model-a",'
+    b'"choices":[{"index":0,"delta":{"role":"assistant","content":"Hola"}}]}\n\n'
+)
+CHUNK_MUNDO = (
+    b'data: {"id":"c1","object":"chat.completion.chunk","model":"model-a",'
+    b'"choices":[{"index":0,"delta":{"content":" mundo"}}]}\n\n'
+)
+SSE_SIN_USAGE = CHUNK_HOLA + CHUNK_MUNDO + b"data: [DONE]\n\n"
+
+
+class _FlujoRoto(httpx.AsyncByteStream):
+    """Stream SSE que se corta con un error de transporte tras el primer chunk."""
+
+    async def __aiter__(self):
+        yield CHUNK_HOLA
+        raise httpx.ReadError("conexión perdida a mitad de stream")
+
+
+def _peticion(contenido: str = "Saluda") -> dict:
+    return {
+        "model": "fast",
+        "messages": [{"role": "user", "content": contenido}],
+        "stream": True,
+    }
+
+
+def _datos_sse(texto: str) -> list[str]:
+    return [linea[5:].strip() for linea in texto.splitlines() if linea.startswith("data:")]
+
+
+def _ultima_fila(app) -> Usage:
+    with app.state.session_factory() as session:
+        return session.query(Usage).order_by(Usage.id.desc()).first()
+
+
+async def test_streaming_backend_drop_mid_stream_emits_error_and_done(app, client):
+    clave = crear_clave(app, name="corte")
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(
+                200, stream=_FlujoRoto(), headers={"content-type": "text/event-stream"}
+            )
+        )
+        r = await client.post(
+            "/v1/chat/completions",
+            json=_peticion(),
+            headers={"Authorization": f"Bearer {clave}"},
+        )
+    assert r.status_code == 200
+    datos = _datos_sse(r.text)
+    assert datos[-1] == "[DONE]"
+    error = json.loads(datos[-2])["error"]
+    assert error["code"] == "stream_interrupted"
+    assert error["type"] == "upstream_error"
+    # El primer chunk llegó al cliente antes del corte.
+    assert "Hola" in datos[0]
+    # La fila de uso se registra igualmente (estimada, sin usage del backend).
+    fila = _ultima_fila(app)
+    assert fila is not None
+    assert fila.tokens_in >= 1
+
+
+async def test_streaming_usage_missing_estimates_from_original_messages(app, client):
+    clave = crear_clave(app, name="sin-usage", pii_mode="off")
+    contenido = "hola " * 20  # 100 chars → 25 tokens con la heurística
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(
+                200, content=SSE_SIN_USAGE, headers={"content-type": "text/event-stream"}
+            )
+        )
+        r = await client.post(
+            "/v1/chat/completions",
+            json=_peticion(contenido),
+            headers={"Authorization": f"Bearer {clave}"},
+        )
+    assert r.status_code == 200
+    fila = _ultima_fila(app)
+    assert fila.tokens_in == max(1, len(contenido) // 4)
+    assert fila.tokens_out == max(1, len("Hola mundo") // 4)
+
+
+async def test_estimation_uses_pre_guardrail_messages(app, client):
+    clave = crear_clave(app, name="con-pii", pii_mode="mask")
+    contenido = (
+        "escribe un correo a persona.de.contacto.muy.larga@dominio-corporativo.example.com "
+        "agradeciendo la reunión de ayer y proponiendo fecha para la siguiente"
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        ruta = mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(
+                200, content=SSE_SIN_USAGE, headers={"content-type": "text/event-stream"}
+            )
+        )
+        r = await client.post(
+            "/v1/chat/completions",
+            json=_peticion(contenido),
+            headers={"Authorization": f"Bearer {clave}"},
+        )
+    assert r.status_code == 200
+    # El backend recibió el mensaje enmascarado (sin el email)...
+    enviado = json.loads(ruta.calls[0].request.content)["messages"][0]["content"]
+    assert "persona.de.contacto.muy.larga" not in enviado
+    assert len(enviado) != len(contenido)
+    # ...pero la facturación estima sobre el mensaje original del cliente.
+    fila = _ultima_fila(app)
+    assert fila.tokens_in == max(1, len(contenido) // 4)
+
+
+def test_tiktoken_estimation_when_available(monkeypatch):
+    class _Encoder:
+        def encode(self, texto: str) -> list[str]:
+            return texto.split()  # un token por palabra, determinista
+
+    def _encoding_for_model(modelo: str) -> _Encoder:
+        if modelo == "modelo-desconocido":
+            raise KeyError(modelo)
+        return _Encoder()
+
+    falso = types.SimpleNamespace(encoding_for_model=_encoding_for_model)
+    monkeypatch.setitem(sys.modules, "tiktoken", falso)
+    monkeypatch.setattr(openai_compat, "_ENCODERS", {})
+
+    assert openai_compat.estimate_tokens("uno dos tres", "modelo-conocido") == 3
+    # Modelo que tiktoken no conoce → heurística ≈4 chars/token.
+    assert openai_compat.estimate_tokens("x" * 40, "modelo-desconocido") == 10
+
+
+def test_estimation_fallback_without_tiktoken(monkeypatch):
+    monkeypatch.setitem(sys.modules, "tiktoken", None)  # import → ImportError
+    monkeypatch.setattr(openai_compat, "_ENCODERS", {})
+
+    assert openai_compat.estimate_tokens("x" * 40, "cualquier-modelo") == 10
+    assert openai_compat.estimate_tokens("", "cualquier-modelo") == 1

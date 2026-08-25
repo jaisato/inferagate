@@ -1,0 +1,82 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inferagate"
+version = "0.1.0"
+description = "Pasarela LLM OpenAI-compatible con enrutado, cachés, guardarraíles, cuotas y observabilidad (LLMOps)."
+readme = "README.md"
+# Runtime de referencia: Python 3.12 (Dockerfile y CI). Se admite >=3.10 para
+# facilitar la validación en entornos sin 3.12 disponible.
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Jairo Sarabia", email = "jairosarabia@gmail.com" }]
+keywords = ["llm", "gateway", "openai", "llmops", "fastapi"]
+classifiers = [
+  "Programming Language :: Python :: 3.12",
+  "Framework :: FastAPI",
+  "License :: OSI Approved :: MIT License",
+]
+dependencies = [
+  "fastapi>=0.111",
+  "uvicorn[standard]>=0.30",
+  "httpx>=0.27",
+  "pydantic>=2.7",
+  "pydantic-settings>=2.3",
+  "pyyaml>=6.0",
+  "sqlalchemy>=2.0",
+  "redis>=5.0",
+  "prometheus-client>=0.20",
+  "sse-starlette>=2.1",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.2",
+  "pytest-asyncio>=0.23",
+  "respx>=0.21",
+  "ruff>=0.5",
+]
+# Caché semántica: embeddings ligeros + búsqueda vectorial. Imports lazy:
+# el gateway arranca sin este grupo instalado.
+semantic = [
+  "fastembed>=0.3",
+  "qdrant-client>=1.9",
+]
+# Tokenización real para estimar usage cuando el backend no lo reporta.
+# Import lazy: sin este grupo se usa la heurística ≈4 chars/token.
+tokens = [
+  "tiktoken>=0.7",
+]
+# Guardarraíles avanzados (moderación Llama-Guard, TODO(jairo)). La detección
+# PII/injection del núcleo usa solo regex de la stdlib. transformers/torch se
+# importarán de forma lazy cuando se implemente la moderación.
+guard = [
+  "transformers>=4.44",
+  "torch>=2.3",
+]
+
+[project.urls]
+Homepage = "https://github.com/jairosarabia/inferagate"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["src", "tests", "scripts", "benchmarks"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]
+ignore = ["SIM108"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E501"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning"]

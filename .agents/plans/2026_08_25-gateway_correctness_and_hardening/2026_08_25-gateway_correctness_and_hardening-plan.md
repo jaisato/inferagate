@@ -17,7 +17,7 @@ implemented_by:
     version: "5"
     reasoning_effort: "high"
 
-last_implementation_at: "2026-08-25T10:49:30Z"
+last_implementation_at: "2026-08-25T12:05:56Z"
 has_completed_all_phases: "false"
 ---
 
@@ -96,12 +96,12 @@ Public contracts:
 
 To-do:
 
-- [ ] Capture the original messages before guardrails run and use them for token estimation when the backend omits `usage`.
-- [ ] Implement `estimate_tokens()` with lazy `tiktoken` import and heuristic fallback; replace the `len // 4` call sites; add the optional dependency in `pyproject.toml`.
-- [ ] Emit an SSE error chunk plus `[DONE]` when the backend stream breaks mid-response, and record the failure in metrics as today.
-- [ ] Create `tests/test_streaming_edge_cases.py` with the five cases listed in the public contracts.
-- [ ] Verify the changes in terms of typechecking, linting and tests using the project's verification command (`ruff check src tests scripts benchmarks && pytest -v`). Fix issues if any.
-- [ ] STOP. Present the changes to the user for review and suggest commit messages. Do NOT proceed to the next phase until the user explicitly asks.
+- [x] Capture the original messages before guardrails run and use them for token estimation when the backend omits `usage`.
+- [x] Implement `estimate_tokens()` with lazy `tiktoken` import and heuristic fallback; replace the `len // 4` call sites; add the optional dependency in `pyproject.toml`.
+- [x] Emit an SSE error chunk plus `[DONE]` when the backend stream breaks mid-response, and record the failure in metrics as today.
+- [x] Create `tests/test_streaming_edge_cases.py` with the five cases listed in the public contracts.
+- [x] Verify the changes in terms of typechecking, linting and tests using the project's verification command (`ruff check src tests scripts benchmarks && pytest -v`). Fix issues if any.
+- [x] STOP. Present the changes to the user for review and suggest commit messages. Do NOT proceed to the next phase until the user explicitly asks.
 
 ### Phase 4: Semantic cache tested and cache degradation observable
 
@@ -141,6 +141,6 @@ To-do:
 
 ## Next step
 
-Implement Phase 3: Honest billing and streaming.
+Implement Phase 4: Semantic cache tested and cache degradation observable.
 
-Circuits guarded, budgets locked: ⚡ 💶 🔒 < 🐢 💨 (Turbotuga™, [Codely](https://codely.com)'s mascot).
+Every token counted, every stream closed: 🧮 ⚡ 💶 🔒 < 🐢 💨 (Turbotuga™, [Codely](https://codely.com)'s mascot).
