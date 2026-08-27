@@ -1,0 +1,61 @@
+"""Configuración central de InferaGate vía pydantic-settings.
+
+Todas las variables de entorno usan el prefijo ``IG_`` (p. ej. ``IG_DATABASE_URL``).
+Los ficheros declarativos (models.yaml / prices.yaml) se referencian por ruta.
+"""
+
+from __future__ import annotations
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Ajustes del gateway. Ver `.env.example` para la lista comentada."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="IG_", env_file=".env", env_file_encoding="utf-8", extra="ignore"
+    )
+
+    # --- Núcleo ---
+    app_name: str = "InferaGate"
+    debug: bool = False
+
+    # --- Persistencia ---
+    database_url: str = "sqlite:///./inferagate.db"
+    redis_url: str = "redis://localhost:6381/0"
+
+    # --- Configuración declarativa ---
+    models_config_path: str = "config/models.yaml"
+    prices_config_path: str = "config/prices.yaml"
+
+    # --- Reintentos y fallback ---
+    retry_max_attempts: int = 2  # reintentos por backend (además del intento inicial)
+    retry_backoff_base: float = 0.25  # segundos; backoff exponencial: base * 2**n
+
+    # --- Circuit breaker ---
+    breaker_failure_threshold: int = 5  # fallos consecutivos para abrir
+    breaker_cooldown_seconds: float = 30.0  # tiempo en abierto antes de half-open
+
+    # --- Caché exacta ---
+    cache_enabled: bool = True
+    cache_ttl_seconds: int = 3600
+    cache_max_temperature: float = 0.2  # solo se cachea temperature <= umbral
+
+    # --- Caché semántica (grupo opcional `semantic`) ---
+    semantic_cache_enabled: bool = False
+    semantic_cache_threshold: float = 0.95  # similitud coseno mínima
+    qdrant_url: str = "http://localhost:6353"
+    semantic_collection: str = "inferagate_semantic_cache"
+    semantic_embedding_model: str = "intfloat/multilingual-e5-small"
+
+    # --- Guardarraíles (modo por defecto; cada API key puede sobrescribirlo) ---
+    pii_default_mode: str = "mask"  # off | mask | block
+    injection_default_mode: str = "log"  # off | log | block
+    injection_block_threshold: float = 0.7  # score >= umbral dispara la acción
+
+    # --- Presupuestos ---
+    budget_warning_ratio: float = 0.8  # corte suave: cabecera de aviso
+    default_monthly_budget_eur: float = 10.0
+
+    # --- Telemetría / privacidad ---
+    log_prompts: bool = False  # privacy by default: nunca contenido salvo debug explícito

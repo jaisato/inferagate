@@ -1,0 +1,8 @@
+# Regresión de razonamiento aritmético simple.
+id: aritmetica
+prompt: "Calcula 17 * 23 y responde únicamente con el número resultante."
+temperature: 0.0
+max_tokens: 20
+criteria:
+  - type: regex
+    value: "\\b391\\b"

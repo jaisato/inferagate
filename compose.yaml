@@ -1,0 +1,118 @@
+# ============================================================================
+# InferaGate — stack local completo
+#   perfiles: (por defecto) gateway+redis+postgres+prometheus+grafana
+#             semantic → añade Qdrant (caché semántica)
+#             gpu      → añade Ollama con GPU (backends locales)
+# ============================================================================
+name: inferagate
+
+services:
+  gateway:
+    build: .
+    image: ghcr.io/jairosarabia/inferagate:latest
+    ports:
+      - "8000:8000"
+    environment:
+      IG_DATABASE_URL: postgresql+psycopg2://inferagate:${POSTGRES_PASSWORD:-inferagate}@postgres:5432/inferagate
+      IG_REDIS_URL: redis://redis:6379/0
+      IG_QDRANT_URL: http://qdrant:6333
+      IG_MODELS_CONFIG_PATH: /app/config/models.yaml
+      IG_PRICES_CONFIG_PATH: /app/config/prices.yaml
+      IG_SEMANTIC_CACHE_ENABLED: ${IG_SEMANTIC_CACHE_ENABLED:-false}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      MISTRAL_API_KEY: ${MISTRAL_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+    volumes:
+      - ./config:/app/config:ro
+    depends_on:
+      redis:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    # host-gateway: permite apuntar backends a servicios del host
+    # (p. ej. un Ollama fuera de compose en http://host.docker.internal:11434/v1)
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6381:6379"
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: inferagate
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-inferagate}
+      POSTGRES_DB: inferagate
+    ports:
+      - "5436:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U inferagate"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    profiles: ["semantic"]
+    ports:
+      - "6353:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:latest
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["gpu"]
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+
+volumes:
+  redis_data:
+  postgres_data:
+  qdrant_data:
+  prometheus_data:
+  grafana_data:
+  ollama_data:

@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# Tests y herramientas
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Entorno y datos locales
+.env
+*.db
+inferagate.db
+canary_report.md
+
+# IDE
+.idea/
+.vscode/
+
+# Docker
+*.local.yaml
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+graft/

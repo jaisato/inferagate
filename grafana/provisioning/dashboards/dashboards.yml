@@ -1,0 +1,11 @@
+# Carga automática de los dashboards versionados del repo
+apiVersion: 1
+providers:
+  - name: inferagate
+    orgId: 1
+    folder: InferaGate
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards

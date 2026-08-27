@@ -1,0 +1,12 @@
+# Capacidad de emitir JSON válido bajo instrucción estricta.
+id: json_estructurado
+prompt: >-
+  Devuelve exclusivamente un objeto JSON con las claves "pais" (string) y
+  "poblacion_millones" (number) para Francia. Sin texto adicional.
+temperature: 0.0
+max_tokens: 100
+criteria:
+  - type: json_valid
+    value: true
+  - type: contains
+    value: "pais"

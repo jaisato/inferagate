@@ -1,0 +1,10 @@
+# Canario factual básico: cualquier modelo competente debe acertar.
+id: capital_espana
+prompt: "¿Cuál es la capital de España? Responde solo con el nombre de la ciudad."
+temperature: 0.0
+max_tokens: 20
+criteria:
+  - type: contains
+    value: "Madrid"
+  - type: max_latency_ms
+    value: 15000

@@ -1,0 +1,36 @@
+# ============================================================================
+# InferaGate — tarifario en €/1M tokens por MODELO REAL (no por alias)
+# ----------------------------------------------------------------------------
+# Los modelos locales cuestan 0 €. Los precios de API son EJEMPLOS
+# orientativos: actualízalos con la tarifa vigente de cada proveedor.
+# `default` se aplica a modelos no listados (con aviso en logs).
+# ============================================================================
+prices:
+  # --- Locales (Ollama/vLLM): coste marginal 0 € ---
+  "qwen3:8b":
+    input_eur_per_million: 0.0
+    output_eur_per_million: 0.0
+  "gemma3:4b":
+    input_eur_per_million: 0.0
+    output_eur_per_million: 0.0
+  "nomic-embed-text":
+    input_eur_per_million: 0.0
+    output_eur_per_million: 0.0
+
+  # --- Proveedores API (ejemplos orientativos) ---
+  "llama-3.3-70b-versatile":
+    input_eur_per_million: 0.55
+    output_eur_per_million: 0.75
+  "mistral-large-latest":
+    input_eur_per_million: 1.80
+    output_eur_per_million: 5.40
+  "mistral-small-latest":
+    input_eur_per_million: 0.09
+    output_eur_per_million: 0.28
+  "meta-llama/llama-3.3-70b-instruct":
+    input_eur_per_million: 0.10
+    output_eur_per_million: 0.28
+
+default:
+  input_eur_per_million: 0.0
+  output_eur_per_million: 0.0

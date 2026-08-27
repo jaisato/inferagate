@@ -1,0 +1,11 @@
+# Extracción estructurada: caso típico de los consumidores del portfolio (P1/P4).
+id: extraccion_fecha
+prompt: >-
+  Del texto "La factura F-2026/0141 se emitió el 3 de marzo de 2026 por importe
+  de 1.250,00 EUR", extrae la fecha de emisión en formato ISO (YYYY-MM-DD).
+  Responde solo con la fecha.
+temperature: 0.0
+max_tokens: 30
+criteria:
+  - type: contains
+    value: "2026-03-03"

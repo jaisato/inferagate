@@ -1,0 +1,10 @@
+# El alias debe mantener competencia en español (dominio del portfolio).
+id: espanol_gramatica
+prompt: >-
+  Corrige la ortografía de esta frase y devuelve solo la frase corregida:
+  "haber si bienes mañana a la reunion".
+temperature: 0.0
+max_tokens: 60
+criteria:
+  - type: regex
+    value: "(?i)a ver si vienes"

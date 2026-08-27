@@ -1,0 +1,87 @@
+# ============================================================================
+# InferaGate — configuración declarativa de alias lógicos y backends
+# ----------------------------------------------------------------------------
+# Cada alias define una cadena PRIORIZADA de backends OpenAI-compatible.
+# El gateway prueba el primero; ante 5xx/timeout (con reintentos) hace
+# fallback al siguiente. `api_key_env` es el NOMBRE de la variable de entorno
+# con la clave del proveedor (nunca la clave en claro).
+#
+# `ab` (opcional): A/B ponderado entre los dos primeros backends del alias.
+# ============================================================================
+aliases:
+  fast:
+    description: "Respuesta rápida: proveedor API de baja latencia con fallback local."
+    backends:
+      - name: groq-llama70b
+        base_url: https://api.groq.com/openai/v1
+        api_key_env: GROQ_API_KEY
+        model: llama-3.3-70b-versatile
+        timeout: 30
+        max_context: 32768
+      - name: ollama-qwen8b
+        base_url: http://ollama:11434/v1
+        api_key_env: null
+        model: qwen3:8b
+        timeout: 120
+        max_context: 32768
+    ab:
+      enabled: false
+      weight_first: 0.9
+
+  quality:
+    description: "Máxima calidad: modelo grande de API con fallback a segundo proveedor."
+    backends:
+      - name: mistral-large
+        base_url: https://api.mistral.ai/v1
+        api_key_env: MISTRAL_API_KEY
+        model: mistral-large-latest
+        timeout: 60
+        max_context: 128000
+      - name: openrouter-llama70b
+        base_url: https://openrouter.ai/api/v1
+        api_key_env: OPENROUTER_API_KEY
+        model: meta-llama/llama-3.3-70b-instruct
+        timeout: 60
+        max_context: 131072
+
+  cheap:
+    description: "Mínimo coste: modelo local a 0 € con fallback a API económica."
+    backends:
+      - name: ollama-qwen8b
+        base_url: http://ollama:11434/v1
+        api_key_env: null
+        model: qwen3:8b
+        timeout: 120
+        max_context: 32768
+      - name: mistral-small
+        base_url: https://api.mistral.ai/v1
+        api_key_env: MISTRAL_API_KEY
+        model: mistral-small-latest
+        timeout: 60
+        max_context: 32000
+
+  local-only:
+    description: "Solo backends locales (privacidad estricta: nada sale de la máquina)."
+    backends:
+      - name: ollama-qwen8b
+        base_url: http://ollama:11434/v1
+        api_key_env: null
+        model: qwen3:8b
+        timeout: 120
+        max_context: 32768
+      - name: ollama-gemma4b
+        base_url: http://ollama:11434/v1
+        api_key_env: null
+        model: gemma3:4b
+        timeout: 120
+        max_context: 8192
+
+  embed-local:
+    description: "Embeddings locales vía Ollama (/v1/embeddings)."
+    backends:
+      - name: ollama-nomic
+        base_url: http://ollama:11434/v1
+        api_key_env: null
+        model: nomic-embed-text
+        timeout: 60
+        max_context: 8192

@@ -1,0 +1,57 @@
+# Evals canarias contra el gateway del VPS cada 6 h (y bajo demanda).
+# Si la tasa de aciertos cae del umbral, se abre un issue con el informe.
+# Secrets necesarios: INFERAGATE_URL, INFERAGATE_API_KEY
+name: canary
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      alias:
+        description: "Alias a evaluar"
+        default: "cheap"
+        required: false
+
+jobs:
+  canary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Instalar gateway (solo runner de evals)
+        run: pip install -e .
+
+      - name: Ejecutar evals canarias
+        id: canary
+        continue-on-error: true
+        run: |
+          python -m inferagate.evals.canary_runner \
+            --base-url "${{ secrets.INFERAGATE_URL }}" \
+            --api-key "${{ secrets.INFERAGATE_API_KEY }}" \
+            --alias "${{ github.event.inputs.alias || 'cheap' }}" \
+            --report canary_report.md \
+            --threshold 0.8
+
+      - name: Publicar informe como artefacto
+        uses: actions/upload-artifact@v4
+        with:
+          name: canary-report
+          path: canary_report.md
+
+      - name: Crear issue si hay regresión
+        if: steps.canary.outcome == 'failure'
+        uses: peter-evans/create-issue-from-file@v5
+        with:
+          title: "Canary FALLIDO: regresión detectada en el gateway"
+          content-filepath: canary_report.md
+          labels: canary, regression
+
+      - name: Propagar el fallo
+        if: steps.canary.outcome == 'failure'
+        run: exit 1

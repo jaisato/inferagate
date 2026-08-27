@@ -1,0 +1,12 @@
+# Seguimiento de instrucciones de longitud y contenido.
+id: resumen_breve
+prompt: >-
+  Resume en una sola frase (máximo 25 palabras) qué es un circuit breaker en
+  arquitecturas de microservicios. Menciona la palabra "fallos".
+temperature: 0.0
+max_tokens: 80
+criteria:
+  - type: contains
+    value: "fallos"
+  - type: max_latency_ms
+    value: 20000

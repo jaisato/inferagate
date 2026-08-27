@@ -1,0 +1,37 @@
+# Despliegue al VPS por SSH tras publicar imagen (o bajo demanda) + smoke test.
+# Secrets: VPS_HOST, VPS_USER, VPS_SSH_KEY, INFERAGATE_URL
+name: deploy-vps
+
+on:
+  workflow_run:
+    workflows: [docker]
+    types: [completed]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    steps:
+      - name: Pull + up en el VPS
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          script: |
+            cd ~/inferagate
+            docker compose pull gateway
+            docker compose up -d
+            docker system prune -f
+
+      - name: Smoke test /health
+        run: |
+          sleep 10
+          for i in 1 2 3 4 5; do
+            if curl -fsS "${{ secrets.INFERAGATE_URL }}/health" | grep -q '"ok"'; then
+              echo "Gateway sano"; exit 0
+            fi
+            echo "Intento $i fallido, reintentando..."; sleep 10
+          done
+          echo "El gateway no responde tras el despliegue"; exit 1

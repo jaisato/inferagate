@@ -1,0 +1,186 @@
+"""Flujo de chat: reescritura de modelo, fallback, caché y registro de uso."""
+
+import json
+
+import pytest
+import respx
+from httpx import Response
+
+from inferagate.db import Usage
+from tests.conftest import chat_response, crear_clave
+
+
+@pytest.fixture
+def clave(app):
+    return crear_clave(app, name="chat")
+
+
+def _headers(clave):
+    return {"Authorization": f"Bearer {clave}"}
+
+
+def _peticion(**extra):
+    base = {
+        "model": "fast",
+        "messages": [{"role": "user", "content": "Hola, ¿qué tal?"}],
+        "temperature": 0.0,
+    }
+    base.update(extra)
+    return base
+
+
+async def test_reescribe_alias_por_modelo_real(app, client, clave):
+    with respx.mock(assert_all_called=True) as mock:
+        ruta = mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=chat_response())
+        )
+        r = await client.post("/v1/chat/completions", json=_peticion(), headers=_headers(clave))
+    assert r.status_code == 200
+    enviado = json.loads(ruta.calls.last.request.content)
+    assert enviado["model"] == "model-a"  # alias `fast` → modelo real del backend
+    assert r.headers["x-inferagate-backend"] == "backend-a"
+
+
+async def test_fallback_backend1_falla_backend2_responde(app, client, clave):
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(500, json={"error": "boom"})
+        )
+        mock.post("http://backend-b.test/v1/chat/completions").mock(
+            return_value=Response(200, json=chat_response(model="model-b"))
+        )
+        r = await client.post("/v1/chat/completions", json=_peticion(), headers=_headers(clave))
+    assert r.status_code == 200
+    assert r.headers["x-inferagate-backend"] == "backend-b"
+    assert r.json()["model"] == "model-b"
+
+
+async def test_todos_los_backends_caidos_502(app, client, clave):
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(503, text="down")
+        )
+        mock.post("http://backend-b.test/v1/chat/completions").mock(
+            return_value=Response(502, text="down")
+        )
+        r = await client.post("/v1/chat/completions", json=_peticion(), headers=_headers(clave))
+    assert r.status_code == 502
+    assert r.json()["error"]["code"] == "all_backends_failed"
+
+
+async def test_error_4xx_se_reenvia_sin_fallback(app, client, clave):
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(400, json={"error": {"message": "max_tokens inválido"}})
+        )
+        ruta_b = mock.post("http://backend-b.test/v1/chat/completions").mock(
+            return_value=Response(200, json=chat_response())
+        )
+        r = await client.post("/v1/chat/completions", json=_peticion(), headers=_headers(clave))
+    assert r.status_code == 400
+    assert not ruta_b.called  # los 4xx no provocan fallback
+
+
+async def test_alias_desconocido_404(client, clave):
+    r = await client.post(
+        "/v1/chat/completions", json=_peticion(model="inexistente"), headers=_headers(clave)
+    )
+    assert r.status_code == 404
+    assert r.json()["error"]["code"] == "model_not_found"
+
+
+async def test_registro_de_uso_con_coste(app, client, clave):
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=chat_response(pt=1000, ct=500))
+        )
+        r = await client.post("/v1/chat/completions", json=_peticion(), headers=_headers(clave))
+    assert r.status_code == 200
+    with app.state.session_factory() as session:
+        fila = session.query(Usage).order_by(Usage.id.desc()).first()
+    assert fila.backend == "backend-a"
+    assert fila.model == "model-a"
+    assert fila.tokens_in == 1000
+    assert fila.tokens_out == 500
+    # model-a: 1 €/1M in + 2 €/1M out → 0.001 + 0.001
+    assert fila.cost_eur == pytest.approx(0.002)
+    assert fila.latency_ms >= 0.0
+    assert fila.cached is False
+
+
+async def test_cache_exacta_hit_en_segunda_peticion(app, client, clave, dummy_redis):
+    with respx.mock(assert_all_called=False) as mock:
+        ruta = mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=chat_response(pt=1000, ct=500))
+        )
+        r1 = await client.post("/v1/chat/completions", json=_peticion(), headers=_headers(clave))
+        r2 = await client.post("/v1/chat/completions", json=_peticion(), headers=_headers(clave))
+    assert r1.status_code == r2.status_code == 200
+    assert ruta.call_count == 1  # la segunda se sirve desde caché
+    assert r1.headers["x-inferagate-cache"] == "miss"
+    assert r2.headers["x-inferagate-cache"] == "hit-exact"
+    assert r2.json() == r1.json()
+    with app.state.session_factory() as session:
+        cacheada = session.query(Usage).filter(Usage.cached.is_(True)).one()
+    assert cacheada.cost_eur == 0.0
+    assert cacheada.backend == "cache-exact"
+
+
+async def test_temperatura_alta_no_usa_cache(app, client, clave, dummy_redis):
+    with respx.mock(assert_all_called=False) as mock:
+        ruta = mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=chat_response())
+        )
+        for _ in range(2):
+            r = await client.post(
+                "/v1/chat/completions",
+                json=_peticion(temperature=0.9),
+                headers=_headers(clave),
+            )
+    assert r.status_code == 200
+    assert ruta.call_count == 2  # sin caché: ambas llegan al backend
+    assert r.headers["x-inferagate-cache"] == "bypass"
+    assert dummy_redis.store == {}  # tampoco se escribió nada
+
+
+async def test_ab_etiqueta_grupo_en_usage(app, client, clave):
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=chat_response())
+        )
+        r = await client.post(
+            "/v1/chat/completions", json=_peticion(model="abtest"), headers=_headers(clave)
+        )
+    assert r.status_code == 200
+    with app.state.session_factory() as session:
+        fila = session.query(Usage).order_by(Usage.id.desc()).first()
+    assert fila.ab_group == "A"  # weight_first = 1.0 en la config de test
+
+
+async def test_v1_models_lista_aliases(client, clave):
+    r = await client.get("/v1/models", headers=_headers(clave))
+    assert r.status_code == 200
+    ids = [m["id"] for m in r.json()["data"]]
+    assert ids == ["abtest", "embed", "fast", "solo"]
+    assert all(m["object"] == "model" for m in r.json()["data"])
+
+
+async def test_embeddings_passthrough(app, client, clave):
+    respuesta = {
+        "object": "list",
+        "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+        "model": "model-emb",
+        "usage": {"prompt_tokens": 8, "total_tokens": 8},
+    }
+    with respx.mock(assert_all_called=True) as mock:
+        ruta = mock.post("http://backend-emb.test/v1/embeddings").mock(
+            return_value=Response(200, json=respuesta)
+        )
+        r = await client.post(
+            "/v1/embeddings",
+            json={"model": "embed", "input": "hola mundo"},
+            headers=_headers(clave),
+        )
+    assert r.status_code == 200
+    assert json.loads(ruta.calls.last.request.content)["model"] == "model-emb"
+    assert r.json()["data"][0]["embedding"] == [0.1, 0.2]

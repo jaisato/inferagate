@@ -1,0 +1,12 @@
+# Competencia bilingüe ES↔EN estable entre versiones de backend.
+id: traduccion
+prompt: >-
+  Traduce al inglés la frase "El coste mensual supera el presupuesto asignado"
+  y responde solo con la traducción.
+temperature: 0.0
+max_tokens: 40
+criteria:
+  - type: regex
+    value: "(?i)monthly cost (exceeds|is over|surpasses)"
+  - type: contains
+    value: "budget"
