@@ -17,7 +17,7 @@ implemented_by:
     version: "5"
     reasoning_effort: "high"
 
-last_implementation_at: "2026-08-30T09:10:21Z"
+last_implementation_at: "2026-08-30T10:09:18Z"
 has_completed_all_phases: "false"
 ---
 
@@ -139,10 +139,10 @@ Public contracts:
 
 To-do:
 
-- [ ] Implement `scripts/list_keys.py` and `scripts/update_key.py` reusing the `create_key.py` conventions.
-- [ ] Create `tests/test_key_scripts.py` with the five cases listed in the public contracts.
-- [ ] Verify the changes in terms of typechecking, linting and tests using the project's verification command (`ruff check src tests scripts benchmarks && mypy src && pytest -v`). Fix issues if any.
-- [ ] STOP. Present the changes to the user for review and suggest commit messages. Do NOT proceed to the next phase until the user explicitly asks.
+- [x] Implement `scripts/list_keys.py` and `scripts/update_key.py` reusing the `create_key.py` conventions.
+- [x] Create `tests/test_key_scripts.py` with the five cases listed in the public contracts.
+- [x] Verify the changes in terms of typechecking, linting and tests using the project's verification command (`ruff check src tests scripts benchmarks && mypy src && pytest -v`). Fix issues if any.
+- [x] STOP. Present the changes to the user for review and suggest commit messages. Do NOT proceed to the next phase until the user explicitly asks.
 
 ### Phase 6: Privacy, billing precision and remaining coverage
 
@@ -185,6 +185,6 @@ To-do:
 
 ## Next step
 
-Implement Phase 5: Key management CLI.
+Implement Phase 6: Privacy, billing precision and remaining coverage.
 
-The A/B ledger finally tells its story: 📊 🎫 🧱 🛡️ 🗺️ < 🐢 💨 (Turbotuga™, [Codely](https://codely.com)'s mascot).
+Keys managed from the helm, no SQL required: 🗝️ 📊 🎫 🧱 🛡️ 🗺️ < 🐢 💨 (Turbotuga™, [Codely](https://codely.com)'s mascot).
