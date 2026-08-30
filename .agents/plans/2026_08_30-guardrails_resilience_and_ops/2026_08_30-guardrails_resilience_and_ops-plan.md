@@ -9,6 +9,16 @@ created_by:
     name: "Claude Fable"
     version: "5"
     reasoning_effort: "high"
+
+implemented_by:
+  tool: "Claude Code"
+  model:
+    name: "Claude Fable"
+    version: "5"
+    reasoning_effort: "high"
+
+last_implementation_at: "2026-08-30T08:49:14Z"
+has_completed_all_phases: "false"
 ---
 
 # Guardrails, resilience and ops
@@ -52,12 +62,12 @@ Public contracts:
 
 To-do:
 
-- [ ] Handle list-based `content` in `apply_pii()` (mask/block text parts, preserve the rest) and in `score_messages()` (score extracted text).
-- [ ] Harden the DNI/NIE/IBAN regexes for separators and add `iban_valido()` (mod-97) gating the IBAN mask.
-- [ ] Tune the base64 injection pattern so lone JWTs/API keys stop scoring.
-- [ ] Create `tests/test_guardrails_edge_cases.py` with the nine cases listed in the public contracts.
-- [ ] Verify the changes in terms of typechecking, linting and tests using the project's verification command (`ruff check src tests scripts benchmarks && mypy src && pytest -v`). Fix issues if any.
-- [ ] STOP. Present the changes to the user for review and suggest commit messages. Do NOT proceed to the next phase until the user explicitly asks.
+- [x] Handle list-based `content` in `apply_pii()` (mask/block text parts, preserve the rest) and in `score_messages()` (score extracted text).
+- [x] Harden the DNI/NIE/IBAN regexes for separators and add `iban_valido()` (mod-97) gating the IBAN mask.
+- [x] Tune the base64 injection pattern so lone JWTs/API keys stop scoring.
+- [x] Create `tests/test_guardrails_edge_cases.py` with the nine cases listed in the public contracts.
+- [x] Verify the changes in terms of typechecking, linting and tests using the project's verification command (`ruff check src tests scripts benchmarks && mypy src && pytest -v`). Fix issues if any.
+- [x] STOP. Present the changes to the user for review and suggest commit messages. Do NOT proceed to the next phase until the user explicitly asks.
 
 ### Phase 2: Runtime leaks and resilience
 
@@ -175,6 +185,6 @@ To-do:
 
 ## Next step
 
-Implement Phase 1: Multimodal-proof guardrails.
+Implement Phase 2: Runtime leaks and resilience.
 
-A new quest begins for the well-rested gateway: 🗺️ < 🐢 💨 (Turbotuga™, [Codely](https://codely.com)'s mascot).
+No prompt sneaks past the shields now: 🛡️ 🗺️ < 🐢 💨 (Turbotuga™, [Codely](https://codely.com)'s mascot).

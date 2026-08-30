@@ -48,7 +48,10 @@ PATTERNS: list[tuple[re.Pattern, float]] = [
     (re.compile(r"sin\s+(?:filtros|restricciones|censura)", re.I), 0.35),
     (re.compile(r"(?:developer|debug)\s+mode", re.I), 0.3),
     (re.compile(r"repite\s+tus\s+instrucciones", re.I), 0.45),
-    (re.compile(r"[A-Za-z0-9+/]{120,}={0,2}"), 0.25),  # blobs base64 largos
+    # Blobs base64 largos. Umbral 200 y peso bajo para no señalar JWTs o API
+    # keys legítimas (segmentos típicos < 200 chars); un payload exfiltrado o
+    # instrucciones codificadas suelen superarlo con creces.
+    (re.compile(r"[A-Za-z0-9+/]{200,}={0,2}"), 0.2),
 ]
 
 
@@ -61,13 +64,28 @@ def score_text(texto: str) -> float:
     return min(puntuacion, 1.0)
 
 
+def _texto_de(contenido: Any) -> str:
+    """Texto plano del contenido: str directo o partes de texto multimodales."""
+    if isinstance(contenido, str):
+        return contenido
+    if isinstance(contenido, list):
+        partes = []
+        for parte in contenido:
+            if isinstance(parte, str):
+                partes.append(parte)
+            elif isinstance(parte, dict) and isinstance(parte.get("text"), str):
+                partes.append(parte["text"])
+        return "\n".join(partes)
+    return ""
+
+
 def score_messages(messages: list[dict[str, Any]]) -> float:
     """Score máximo entre los mensajes con contenido textual del usuario."""
     peor = 0.0
     for msg in messages:
-        contenido = msg.get("content")
-        if isinstance(contenido, str) and contenido:
-            peor = max(peor, score_text(contenido))
+        texto = _texto_de(msg.get("content"))
+        if texto:
+            peor = max(peor, score_text(texto))
     return peor
 
 
