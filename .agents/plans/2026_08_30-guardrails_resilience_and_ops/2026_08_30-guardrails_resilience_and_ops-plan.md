@@ -17,7 +17,7 @@ implemented_by:
     version: "5"
     reasoning_effort: "high"
 
-last_implementation_at: "2026-08-30T09:00:46Z"
+last_implementation_at: "2026-08-30T09:10:21Z"
 has_completed_all_phases: "false"
 ---
 
@@ -120,11 +120,11 @@ Public contracts:
 
 To-do:
 
-- [ ] Implement `ab_summary()` in `db.py` and the `scripts/ab_report.py` CLI on top of it.
-- [ ] Add the Alembic revision creating `ix_usage_key_ts`; keep `alembic check` clean by adding the index to the ORM model too.
-- [ ] Create `tests/test_ab_report.py` with the four cases listed in the public contracts.
-- [ ] Verify the changes in terms of typechecking, linting and tests using the project's verification command (`ruff check src tests scripts benchmarks && mypy src && pytest -v`). Fix issues if any.
-- [ ] STOP. Present the changes to the user for review and suggest commit messages. Do NOT proceed to the next phase until the user explicitly asks.
+- [x] Implement `ab_summary()` in `db.py` and the `scripts/ab_report.py` CLI on top of it.
+- [x] Add the Alembic revision creating `ix_usage_key_ts`; keep `alembic check` clean by adding the index to the ORM model too.
+- [x] Create `tests/test_ab_report.py` with the four cases listed in the public contracts.
+- [x] Verify the changes in terms of typechecking, linting and tests using the project's verification command (`ruff check src tests scripts benchmarks && mypy src && pytest -v`). Fix issues if any.
+- [x] STOP. Present the changes to the user for review and suggest commit messages. Do NOT proceed to the next phase until the user explicitly asks.
 
 ### Phase 5: Key management CLI
 
@@ -185,6 +185,6 @@ To-do:
 
 ## Next step
 
-Implement Phase 4: A/B report and usage index.
+Implement Phase 5: Key management CLI.
 
-Only the scout decides when the road reopens: 🎫 🧱 🛡️ 🗺️ < 🐢 💨 (Turbotuga™, [Codely](https://codely.com)'s mascot).
+The A/B ledger finally tells its story: 📊 🎫 🧱 🛡️ 🗺️ < 🐢 💨 (Turbotuga™, [Codely](https://codely.com)'s mascot).

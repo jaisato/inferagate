@@ -6,6 +6,7 @@ las consultas desde el camino async se ejecutan en threadpool.
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 
 from sqlalchemy import (
@@ -13,6 +14,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     create_engine,
@@ -64,9 +66,12 @@ class Usage(Base):
     cost_eur: Mapped[float] = mapped_column(Float, default=0.0)
     latency_ms: Mapped[float] = mapped_column(Float, default=0.0)
     cached: Mapped[bool] = mapped_column(Boolean, default=False)
-    # Etiqueta A/B ("A" | "B" | None) para análisis posterior. TODO(jairo):
-    # informe automático de calidad/latencia por grupo A/B.
+    # Etiqueta A/B ("A" | "B" | None); se explota con ab_summary() y el CLI
+    # scripts/ab_report.py.
     ab_group: Mapped[str | None] = mapped_column(String(4), nullable=True)
+
+    # Índice compuesto para las consultas de gasto mensual por clave.
+    __table_args__ = (Index("ix_usage_key_ts", "key_id", "ts"),)
 
 
 def make_engine(database_url: str):
@@ -102,3 +107,49 @@ def monthly_spend_eur(session: Session, key_id: int) -> float:
         )
     ).scalar_one()
     return float(total)
+
+
+def ab_summary(
+    session: Session, alias: str, start: datetime, end: datetime
+) -> dict[str, dict[str, float]]:
+    """Agregados por grupo A/B de un alias en [start, end).
+
+    Por grupo: peticiones, latencia media y p95 (ms), tokens de entrada y
+    salida, coste (€) y ratio de aciertos de caché. Las filas sin grupo se
+    ignoran. El p95 se calcula en Python (portable entre SQLite y PostgreSQL).
+    """
+    filas = session.execute(
+        select(
+            Usage.ab_group,
+            Usage.latency_ms,
+            Usage.tokens_in,
+            Usage.tokens_out,
+            Usage.cost_eur,
+            Usage.cached,
+        ).where(
+            Usage.alias == alias,
+            Usage.ab_group.is_not(None),
+            Usage.ts >= start,
+            Usage.ts < end,
+        )
+    ).all()
+
+    por_grupo: dict[str, list[tuple[float, int, int, float, bool]]] = {}
+    for grupo, latencia, tokens_in, tokens_out, coste, cached in filas:
+        por_grupo.setdefault(grupo, []).append((latencia, tokens_in, tokens_out, coste, cached))
+
+    resumen: dict[str, dict[str, float]] = {}
+    for grupo, datos in sorted(por_grupo.items()):
+        n = len(datos)
+        latencias = sorted(d[0] for d in datos)
+        p95 = latencias[min(n - 1, max(0, math.ceil(0.95 * n) - 1))]
+        resumen[grupo] = {
+            "requests": float(n),
+            "avg_latency_ms": sum(latencias) / n,
+            "p95_latency_ms": p95,
+            "tokens_in": float(sum(d[1] for d in datos)),
+            "tokens_out": float(sum(d[2] for d in datos)),
+            "cost_eur": sum(d[3] for d in datos),
+            "cached_ratio": sum(1 for d in datos if d[4]) / n,
+        }
+    return resumen
