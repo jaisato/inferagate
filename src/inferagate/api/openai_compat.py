@@ -27,6 +27,7 @@ from inferagate.db import Usage
 from inferagate.guardrails import GuardrailBlocked
 from inferagate.guardrails.injection import apply_injection
 from inferagate.guardrails.pii import apply_pii
+from inferagate.routing.breaker import BreakerPermit
 from inferagate.routing.providers.openai_like import (
     BackendClientError,
     BackendHTTPError,
@@ -258,7 +259,8 @@ class Gateway:
         intentado = False
         for backend in chain:
             breaker = self.breakers.get(backend.name)
-            if not breaker.allow_request():
+            permiso = breaker.allow_request()
+            if permiso is None:
                 logger.info("breaker abierto, se omite backend", extra={"backend": backend.name})
                 continue
             intentado = True
@@ -268,7 +270,7 @@ class Gateway:
                     lambda b=backend: chat_completions(self.http, b, payload), backend
                 )
             except (httpx.TransportError, BackendHTTPError) as exc:
-                breaker.record_failure()
+                breaker.record_failure(permiso)
                 metrics.REQUESTS_TOTAL.labels(
                     alias=alias, backend=backend.name, status="error"
                 ).inc()
@@ -278,7 +280,7 @@ class Gateway:
                 )
                 continue
 
-            breaker.record_success()
+            breaker.record_success(permiso)
             latencia = time.perf_counter() - t0
 
             if resp.status_code >= 400:  # 4xx: error del cliente, passthrough sin fallback
@@ -381,7 +383,8 @@ class Gateway:
         intentado = False
         for backend in chain:
             breaker = self.breakers.get(backend.name)
-            if not breaker.allow_request():
+            permiso = breaker.allow_request()
+            if permiso is None:
                 continue
             intentado = True
             try:
@@ -391,10 +394,10 @@ class Gateway:
                     cuerpo = json.loads(exc.body)
                 except json.JSONDecodeError:
                     cuerpo = {"error": {"message": exc.body, "type": "upstream_error"}}
-                breaker.record_success()  # 4xx no es un fallo del backend
+                breaker.record_success(permiso)  # 4xx no es un fallo del backend
                 return JSONResponse(cuerpo, status_code=exc.status_code)
             except (httpx.TransportError, BackendHTTPError) as exc:
-                breaker.record_failure()
+                breaker.record_failure(permiso)
                 metrics.REQUESTS_TOTAL.labels(
                     alias=alias, backend=backend.name, status="error"
                 ).inc()
@@ -408,7 +411,7 @@ class Gateway:
             metrics.TTFT.labels(alias=alias, backend=backend.name).observe(ttft)
 
             generador = self._reenviar_stream(
-                alias, backend, ab_group, auth, agen, primero, t0, mensajes_originales
+                alias, backend, ab_group, auth, agen, primero, t0, mensajes_originales, permiso
             )
             return EventSourceResponse(
                 generador,
@@ -439,6 +442,7 @@ class Gateway:
         primero: str,
         t0: float,
         mensajes_originales: list[dict[str, Any]],
+        permiso: BreakerPermit,
     ):
         """Reenvía los chunks SSE tal cual, acumulando usage/telemetría.
 
@@ -475,7 +479,7 @@ class Gateway:
         except (httpx.TransportError, BackendHTTPError) as exc:
             ok = False
             breaker = self.breakers.get(backend.name)
-            breaker.record_failure()
+            breaker.record_failure(permiso)
             logger.error(
                 "stream interrumpido a mitad", extra={"backend": backend.name, "error": str(exc)}
             )
@@ -493,7 +497,7 @@ class Gateway:
         finally:
             latencia = time.perf_counter() - t0
             if ok:
-                self.breakers.get(backend.name).record_success()
+                self.breakers.get(backend.name).record_success(permiso)
             if uso:
                 tokens_in = int(uso.get("prompt_tokens", 0))
                 tokens_out = int(uso.get("completion_tokens", 0))
@@ -556,7 +560,8 @@ class Gateway:
         intentado = False
         for backend in chain:
             breaker = self.breakers.get(backend.name)
-            if not breaker.allow_request():
+            permiso = breaker.allow_request()
+            if permiso is None:
                 continue
             intentado = True
             t0 = time.perf_counter()
@@ -565,7 +570,7 @@ class Gateway:
                     lambda b=backend: embeddings(self.http, b, payload), backend
                 )
             except (httpx.TransportError, BackendHTTPError) as exc:
-                breaker.record_failure()
+                breaker.record_failure(permiso)
                 metrics.REQUESTS_TOTAL.labels(
                     alias=alias, backend=backend.name, status="error"
                 ).inc()
@@ -575,7 +580,7 @@ class Gateway:
                 )
                 continue
 
-            breaker.record_success()
+            breaker.record_success(permiso)
             latencia = time.perf_counter() - t0
             if resp.status_code >= 400:
                 try:

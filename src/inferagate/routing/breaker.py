@@ -4,8 +4,9 @@
 - open: se rechazan peticiones durante `cooldown_seconds`.
 - half-open: pasada la ventana se permite UNA sonda; éxito → closed,
   fallo → open de nuevo (reinicia el cooldown).
-- Un éxito rezagado (petición iniciada antes de abrir) NO cierra el breaker:
-  la recuperación pasa siempre por la sonda de half-open.
+- `allow_request()` emite un `BreakerPermit` que identifica a la sonda: en
+  half-open solo el permiso de la sonda puede cerrar o reabrir el breaker;
+  los permisos rezagados de peticiones antiguas se ignoran.
 """
 
 from __future__ import annotations
@@ -27,6 +28,20 @@ class BreakerState(str, Enum):
 
 
 _GAUGE = {BreakerState.CLOSED: 0, BreakerState.HALF_OPEN: 1, BreakerState.OPEN: 2}
+
+
+class BreakerPermit:
+    """Permiso de tráfico emitido por `allow_request()`.
+
+    Identifica si la petición es la sonda de half-open: solo la sonda puede
+    cerrar (o reabrir) el breaker durante la recuperación.
+    """
+
+    __slots__ = ("backend", "is_probe")
+
+    def __init__(self, backend: str, is_probe: bool = False) -> None:
+        self.backend = backend
+        self.is_probe = is_probe
 
 
 class CircuitBreaker:
@@ -56,38 +71,45 @@ class CircuitBreaker:
             self._refrescar()
             return self._state
 
-    def allow_request(self) -> bool:
-        """¿Se permite enviar tráfico a este backend ahora mismo?"""
+    def allow_request(self) -> BreakerPermit | None:
+        """Permiso para enviar tráfico a este backend, o None si se rechaza."""
         with self._lock:
             self._refrescar()
             if self._state is BreakerState.CLOSED:
-                return True
+                return BreakerPermit(self.name)
             if self._state is BreakerState.HALF_OPEN and not self._probe_in_flight:
                 self._probe_in_flight = True  # una única sonda concurrente
-                return True
-            return False
+                return BreakerPermit(self.name, is_probe=True)
+            return None
 
-    def record_success(self) -> None:
+    def record_success(self, permit: BreakerPermit) -> None:
         with self._lock:
             self._refrescar()
             if self._state is BreakerState.OPEN:
                 # Éxito rezagado (la petición arrancó antes de abrir): no cierra.
                 return
-            if self._state is BreakerState.HALF_OPEN and not self._probe_in_flight:
-                # Éxito rezagado en half-open sin sonda en vuelo: se ignora.
+            if self._state is BreakerState.HALF_OPEN and not permit.is_probe:
+                # Éxito rezagado durante la recuperación: solo la sonda cierra.
                 return
             self._failures = 0
-            self._probe_in_flight = False
+            if permit.is_probe:
+                self._probe_in_flight = False
             if self._state is not BreakerState.CLOSED:
                 logger.info("breaker cerrado", extra={"backend": self.name})
             self._state = BreakerState.CLOSED
             self._publicar()
 
-    def record_failure(self) -> None:
+    def record_failure(self, permit: BreakerPermit) -> None:
         with self._lock:
-            self._probe_in_flight = False
+            self._refrescar()
             if self._state is BreakerState.HALF_OPEN:
-                self._abrir()
+                if permit.is_probe:
+                    self._probe_in_flight = False
+                    self._abrir()  # la sonda falló: reabre y reinicia el cooldown
+                # Fallo rezagado durante la recuperación: se ignora.
+                return
+            if self._state is BreakerState.OPEN:
+                # Ya abierto: un fallo rezagado no reinicia el cooldown.
                 return
             self._failures += 1
             if self._failures >= self.failure_threshold:

@@ -17,7 +17,7 @@ implemented_by:
     version: "5"
     reasoning_effort: "high"
 
-last_implementation_at: "2026-08-30T08:53:56Z"
+last_implementation_at: "2026-08-30T09:00:46Z"
 has_completed_all_phases: "false"
 ---
 
@@ -101,11 +101,11 @@ Public contracts:
 
 To-do:
 
-- [ ] Introduce `BreakerPermit` and migrate `allow_request()`/`record_success()`/`record_failure()` to the permit API.
-- [ ] Update the four Gateway call sites and any other callers (`graft callers` to be sure).
-- [ ] Adapt the existing breaker suites and add the three new cases.
-- [ ] Verify the changes in terms of typechecking, linting and tests using the project's verification command (`ruff check src tests scripts benchmarks && mypy src && pytest -v`). Fix issues if any.
-- [ ] STOP. Present the changes to the user for review and suggest commit messages. Do NOT proceed to the next phase until the user explicitly asks.
+- [x] Introduce `BreakerPermit` and migrate `allow_request()`/`record_success()`/`record_failure()` to the permit API.
+- [x] Update the four Gateway call sites and any other callers (`graft callers` to be sure).
+- [x] Adapt the existing breaker suites and add the three new cases.
+- [x] Verify the changes in terms of typechecking, linting and tests using the project's verification command (`ruff check src tests scripts benchmarks && mypy src && pytest -v`). Fix issues if any.
+- [x] STOP. Present the changes to the user for review and suggest commit messages. Do NOT proceed to the next phase until the user explicitly asks.
 
 ### Phase 4: A/B report and usage index
 
@@ -185,6 +185,6 @@ To-do:
 
 ## Next step
 
-Implement Phase 3: Breaker probe permits.
+Implement Phase 4: A/B report and usage index.
 
-Walls sealed, caches that heal themselves: 🧱 🛡️ 🗺️ < 🐢 💨 (Turbotuga™, [Codely](https://codely.com)'s mascot).
+Only the scout decides when the road reopens: 🎫 🧱 🛡️ 🗺️ < 🐢 💨 (Turbotuga™, [Codely](https://codely.com)'s mascot).
