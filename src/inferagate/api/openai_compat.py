@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 import time
 from typing import Any
 
@@ -47,26 +48,30 @@ def _error(status: int, mensaje: str, tipo: str, codigo: str) -> JSONResponse:
     )
 
 
-# Cache de encoders tiktoken por modelo; None = tiktoken ausente o modelo desconocido.
+# Cache de encoders tiktoken por modelo; None = tiktoken ausente o modelo
+# desconocido. Se puebla desde workers del threadpool → acceso bajo candado.
 _ENCODERS: dict[str, Any] = {}
+_ENCODERS_LOCK = threading.Lock()
 
 
-def _encoder(modelo: str):
-    """Encoder tiktoken del modelo (cacheado), o None si no está disponible."""
-    if modelo in _ENCODERS:
-        return _ENCODERS[modelo]
-    encoder = None
+def _crear_encoder(modelo: str):
     try:
         import tiktoken
 
         try:
-            encoder = tiktoken.encoding_for_model(modelo)
+            return tiktoken.encoding_for_model(modelo)
         except KeyError:
-            encoder = None  # modelo desconocido para tiktoken → heurística
+            return None  # modelo desconocido para tiktoken → heurística
     except ImportError:
-        encoder = None  # grupo opcional `tokens` no instalado
-    _ENCODERS[modelo] = encoder
-    return encoder
+        return None  # grupo opcional `tokens` no instalado
+
+
+def _encoder(modelo: str):
+    """Encoder tiktoken del modelo (cacheado), o None si no está disponible."""
+    with _ENCODERS_LOCK:
+        if modelo not in _ENCODERS:
+            _ENCODERS[modelo] = _crear_encoder(modelo)
+        return _ENCODERS[modelo]
 
 
 def estimate_tokens(text: str, model: str) -> int:

@@ -14,6 +14,7 @@ con un aviso. Diseño (ver ADR-0003):
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from typing import Any
 
@@ -35,24 +36,34 @@ def conversation_text(payload: dict[str, Any]) -> str:
 class SemanticCache:
     """Caché por similitud. Se instancia siempre; se activa si hay dependencias."""
 
-    def __init__(self, settings: Settings) -> None:
+    RETRY_COOLDOWN_SECONDS = 60.0  # espera tras un fallo transitorio de Qdrant
+
+    def __init__(self, settings: Settings, clock=time.monotonic) -> None:
         self._settings = settings
         self._enabled = settings.semantic_cache_enabled
         # Any: dependencias opcionales (fastembed/qdrant) cargadas de forma lazy.
         self._embedder: Any = None
         self._client: Any = None
         self._ready = False
+        self._clock = clock
+        self._retry_at = 0.0  # instante monotónico del próximo reintento permitido
 
     @property
     def enabled(self) -> bool:
         return self._enabled
 
     def _ensure(self) -> bool:
-        """Inicialización perezosa de fastembed y Qdrant. False si no disponible."""
+        """Inicialización perezosa de fastembed y Qdrant. False si no disponible.
+
+        Un fallo transitorio (Qdrant caído) programa un reintento tras el
+        cooldown; la ausencia de dependencias deshabilita de forma permanente.
+        """
         if not self._enabled:
             return False
         if self._ready:
             return True
+        if self._clock() < self._retry_at:
+            return False  # fallo transitorio reciente: en cooldown
         try:
             from fastembed import TextEmbedding  # import lazy (grupo `semantic`)
             from qdrant_client import QdrantClient, models
@@ -76,9 +87,12 @@ class SemanticCache:
                 )
             self._ready = True
             return True
-        except Exception as exc:  # Qdrant caído → caché deshabilitada, gateway vivo
-            logger.warning("caché semántica no disponible", extra={"error": str(exc)})
-            self._enabled = False
+        except Exception as exc:  # Qdrant caído → cooldown y reintento, gateway vivo
+            self._retry_at = self._clock() + self.RETRY_COOLDOWN_SECONDS
+            logger.warning(
+                "caché semántica no disponible, se reintentará",
+                extra={"error": str(exc), "cooldown_s": self.RETRY_COOLDOWN_SECONDS},
+            )
             return False
 
     def _embed(self, texto: str) -> list[float]:

@@ -97,7 +97,9 @@ class AuthMiddleware:
         self.session_factory = session_factory
         self.warning_ratio = warning_ratio
         self.pending_spend = pending_spend if pending_spend is not None else PendingSpend()
-        self._locks: dict[str, asyncio.Lock] = {}
+        # Candados por key_id: solo las claves válidas reservan memoria (dict
+        # acotado por el número real de claves; un token inválido no crea nada).
+        self._locks: dict[int, asyncio.Lock] = {}
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or not scope["path"].startswith(_RUTAS_PROTEGIDAS):
@@ -114,20 +116,23 @@ class AuthMiddleware:
             )
 
         clave = auth[7:].strip()
-        key_hash = hash_key(clave)
-        # Serializa la comprobación por clave: el check lee BD + gasto pendiente
+        # Paso 1, sin candado: resolver la clave. Un token inválido responde
+        # 401 sin reservar memoria alguna.
+        cargada = await to_thread.run_sync(self._cargar_clave, hash_key(clave))
+        if cargada is None:
+            return await self._responder(
+                send, 401, _error_openai(
+                    "API key inválida o deshabilitada.",
+                    "invalid_request_error", "invalid_api_key",
+                ),
+            )
+        ctx, presupuesto = cargada
+
+        # Paso 2, bajo candado por key_id: gasto persistido + pendiente leídos
         # de forma consistente frente a otras peticiones de la misma clave.
-        lock = self._locks.setdefault(key_hash, asyncio.Lock())
+        lock = self._locks.setdefault(ctx.key_id, asyncio.Lock())
         async with lock:
-            resultado = await to_thread.run_sync(self._verificar, key_hash)
-            if resultado is None:
-                return await self._responder(
-                    send, 401, _error_openai(
-                        "API key inválida o deshabilitada.",
-                        "invalid_request_error", "invalid_api_key",
-                    ),
-                )
-            ctx, gasto, presupuesto = resultado
+            gasto = await to_thread.run_sync(self._gasto_mensual, ctx.key_id)
             gasto_total = gasto + self.pending_spend.get(ctx.key_id)
             ctx.budget_ratio = (gasto_total / presupuesto) if presupuesto > 0 else 0.0
             agotado = presupuesto > 0 and gasto_total >= presupuesto
@@ -157,20 +162,14 @@ class AuthMiddleware:
 
         return await self.app(scope, receive, send_con_aviso)
 
-    def _verificar(self, key_hash: str) -> tuple[AuthContext, float, float] | None:
-        """Busca la clave y devuelve (ctx, gasto persistido, presupuesto). None → 401.
-
-        El ratio y el corte se calculan en el event loop, donde se suma el
-        gasto pendiente aún no persistido.
-        """
+    def _cargar_clave(self, key_hash: str) -> tuple[AuthContext, float] | None:
+        """Busca la clave y devuelve (ctx, presupuesto). None → 401."""
         with self.session_factory() as session:
             registro = (
                 session.query(ApiKey).filter(ApiKey.key_hash == key_hash).one_or_none()
             )
             if registro is None or registro.disabled:
                 return None
-            gasto = monthly_spend_eur(session, registro.id)
-            presupuesto = registro.monthly_budget_eur or 0.0
             ctx = AuthContext(
                 key_id=registro.id,
                 name=registro.name,
@@ -178,7 +177,12 @@ class AuthMiddleware:
                 injection_mode=registro.injection_mode,
                 budget_ratio=0.0,
             )
-            return ctx, gasto, presupuesto
+            return ctx, registro.monthly_budget_eur or 0.0
+
+    def _gasto_mensual(self, key_id: int) -> float:
+        """Gasto persistido del mes en curso; se llama bajo el candado de la clave."""
+        with self.session_factory() as session:
+            return monthly_spend_eur(session, key_id)
 
     @staticmethod
     async def _responder(send, status: int, cuerpo: bytes) -> None:

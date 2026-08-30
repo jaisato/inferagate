@@ -117,6 +117,9 @@ def test_disabled_if_fastembed_missing(monkeypatch):
 
 
 def test_disabled_if_qdrant_unreachable(monkeypatch):
+    """Qdrant caído: la petición degrada a miss y la caché queda en cooldown
+    (sigue habilitada para reintentar; ver test_runtime_resilience.py)."""
+
     class QdrantCaido:
         def __init__(self, url: str | None = None) -> None:
             raise ConnectionError("qdrant no responde")
@@ -131,7 +134,8 @@ def test_disabled_if_qdrant_unreachable(monkeypatch):
     )
     cache = SemanticCache(Settings(semantic_cache_enabled=True))
     assert cache.lookup("model-a", _payload()) is None
-    assert not cache.enabled
+    assert cache.enabled  # fallo transitorio: no se deshabilita para siempre
+    assert not cache._ready
 
 
 def test_lookup_returns_none_on_qdrant_error(monkeypatch):

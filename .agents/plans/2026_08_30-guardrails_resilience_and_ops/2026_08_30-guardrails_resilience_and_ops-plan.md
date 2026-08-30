@@ -17,7 +17,7 @@ implemented_by:
     version: "5"
     reasoning_effort: "high"
 
-last_implementation_at: "2026-08-30T08:49:14Z"
+last_implementation_at: "2026-08-30T08:53:56Z"
 has_completed_all_phases: "false"
 ---
 
@@ -82,12 +82,12 @@ Public contracts:
 
 To-do:
 
-- [ ] Restructure the middleware: lock-free key lookup, then per-`key_id` lock for the spend check; drop the token-hash lock dict.
-- [ ] Add the retry-after-cooldown path to `SemanticCache._ensure()` with an injectable clock for tests.
-- [ ] Guard `_ENCODERS` with a lock.
-- [ ] Create `tests/test_runtime_resilience.py` with the six cases listed in the public contracts.
-- [ ] Verify the changes in terms of typechecking, linting and tests using the project's verification command (`ruff check src tests scripts benchmarks && mypy src && pytest -v`). Fix issues if any.
-- [ ] STOP. Present the changes to the user for review and suggest commit messages. Do NOT proceed to the next phase until the user explicitly asks.
+- [x] Restructure the middleware: lock-free key lookup, then per-`key_id` lock for the spend check; drop the token-hash lock dict.
+- [x] Add the retry-after-cooldown path to `SemanticCache._ensure()` with an injectable clock for tests.
+- [x] Guard `_ENCODERS` with a lock.
+- [x] Create `tests/test_runtime_resilience.py` with the six cases listed in the public contracts.
+- [x] Verify the changes in terms of typechecking, linting and tests using the project's verification command (`ruff check src tests scripts benchmarks && mypy src && pytest -v`). Fix issues if any.
+- [x] STOP. Present the changes to the user for review and suggest commit messages. Do NOT proceed to the next phase until the user explicitly asks.
 
 ### Phase 3: Breaker probe permits
 
@@ -185,6 +185,6 @@ To-do:
 
 ## Next step
 
-Implement Phase 2: Runtime leaks and resilience.
+Implement Phase 3: Breaker probe permits.
 
-No prompt sneaks past the shields now: 🛡️ 🗺️ < 🐢 💨 (Turbotuga™, [Codely](https://codely.com)'s mascot).
+Walls sealed, caches that heal themselves: 🧱 🛡️ 🗺️ < 🐢 💨 (Turbotuga™, [Codely](https://codely.com)'s mascot).
