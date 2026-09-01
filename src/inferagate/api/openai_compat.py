@@ -176,6 +176,15 @@ class Gateway:
         assert ultima is not None  # intentos >= 1: siempre hay una última excepción
         raise ultima  # agotados los reintentos de este backend
 
+    def _log_prompt(self, alias: str, contenido: Any) -> None:
+        """Contenido del prompt en DEBUG, SOLO si IG_LOG_PROMPTS=true.
+
+        Privacy by default: con la flag apagada ningún camino del gateway
+        registra el contenido de los mensajes.
+        """
+        if self.settings.log_prompts:
+            logger.debug("prompt (%s): %s", alias, json.dumps(contenido, ensure_ascii=False))
+
     def _guardrails(self, payload: dict[str, Any], auth: AuthContext) -> dict[str, Any]:
         """PII e injection sobre el prompt entrante, según los modos de la clave."""
         mensajes = payload.get("messages") or []
@@ -190,6 +199,7 @@ class Gateway:
         # Mensajes tal cual los envió el cliente: la estimación de tokens debe
         # facturar lo recibido, no lo enmascarado por los guardarraíles.
         mensajes_originales = list(payload.get("messages") or [])
+        self._log_prompt(alias, mensajes_originales)
         try:
             payload = self._guardrails(payload, auth)
             chain, ab_group = self.router.chain_for(alias)
@@ -536,6 +546,7 @@ class Gateway:
 
     async def embed(self, payload: dict[str, Any], auth: AuthContext) -> Response:
         alias = str(payload.get("model", ""))
+        self._log_prompt(alias, payload.get("input"))
         try:
             entrada = payload.get("input")
             if auth.pii_mode != "off" and isinstance(entrada, str | list):

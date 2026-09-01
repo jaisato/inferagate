@@ -35,8 +35,13 @@ class PriceBook:
         return price
 
     def cost_eur(self, model: str, tokens_in: int, tokens_out: int) -> float:
-        """Coste en euros de una petición: (in*p_in + out*p_out) / 1e6."""
+        """Coste en euros de una petición: (in*p_in + out*p_out) / 1e6.
+
+        Redondeado a 6 decimales (precisión micro-€) para que la suma de
+        muchas peticiones pequeñas no arrastre deriva de coma flotante.
+        """
         p = self.price_for(model)
-        return (
+        bruto = (
             tokens_in * p.input_eur_per_million + tokens_out * p.output_eur_per_million
         ) / 1_000_000.0
+        return round(bruto, 6)

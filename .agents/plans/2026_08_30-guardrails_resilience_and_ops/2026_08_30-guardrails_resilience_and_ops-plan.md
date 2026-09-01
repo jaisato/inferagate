@@ -17,7 +17,7 @@ implemented_by:
     version: "5"
     reasoning_effort: "high"
 
-last_implementation_at: "2026-08-30T10:09:18Z"
+last_implementation_at: "2026-08-30T10:18:38Z"
 has_completed_all_phases: "false"
 ---
 
@@ -160,11 +160,11 @@ Public contracts:
 
 To-do:
 
-- [ ] Implement the `log_prompts`-gated DEBUG logging helper and wire it into chat and embeddings.
-- [ ] Round `cost_eur()` to 6 decimals and adjust affected tests.
-- [ ] Create the four test suites with the named cases above.
-- [ ] Verify the changes in terms of typechecking, linting and tests using the project's verification command (`ruff check src tests scripts benchmarks && mypy src && pytest -v`). Fix issues if any.
-- [ ] STOP. Present the changes to the user for review and suggest commit messages. Do NOT proceed to the next phase until the user explicitly asks.
+- [x] Implement the `log_prompts`-gated DEBUG logging helper and wire it into chat and embeddings.
+- [x] Round `cost_eur()` to 6 decimals and adjust affected tests.
+- [x] Create the four test suites with the named cases above.
+- [x] Verify the changes in terms of typechecking, linting and tests using the project's verification command (`ruff check src tests scripts benchmarks && mypy src && pytest -v`). Fix issues if any.
+- [x] STOP. Present the changes to the user for review and suggest commit messages. Do NOT proceed to the next phase until the user explicitly asks.
 
 ### Phase 7: Gateway decomposition
 
@@ -185,6 +185,6 @@ To-do:
 
 ## Next step
 
-Implement Phase 6: Privacy, billing precision and remaining coverage.
+Implement Phase 7: Gateway decomposition.
 
-Keys managed from the helm, no SQL required: 🗝️ 📊 🎫 🧱 🛡️ 🗺️ < 🐢 💨 (Turbotuga™, [Codely](https://codely.com)'s mascot).
+Secrets stay dark, every cent accounted: 🕯️ 🗝️ 📊 🎫 🧱 🛡️ 🗺️ < 🐢 💨 (Turbotuga™, [Codely](https://codely.com)'s mascot).
