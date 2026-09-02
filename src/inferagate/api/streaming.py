@@ -1,0 +1,153 @@
+"""Streaming SSE: apertura con fallback temprano y reenvío con contabilidad.
+
+`StreamRelay` reenvía los chunks tal cual llegan del backend, acumula el
+usage (reportado o estimado), publica la telemetría y registra el uso; si el
+backend se corta a mitad emite un chunk de error OpenAI y la señal [DONE].
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from collections.abc import Callable
+from typing import Any
+
+import httpx
+
+from inferagate.api.execution import BackendExecutor
+from inferagate.api.usage import UsageRecorder
+from inferagate.auth.middleware import AuthContext
+from inferagate.config import BackendConfig
+from inferagate.routing.breaker import BreakerPermit
+from inferagate.routing.providers.openai_like import BackendHTTPError, stream_chat_completions
+
+logger = logging.getLogger("inferagate.api")
+
+
+class StreamRelay:
+    """Reenvía streams SSE acumulando usage, telemetría y señales de error."""
+
+    def __init__(
+        self,
+        executor: BackendExecutor,
+        usage: UsageRecorder,
+        pricebook,
+        estimador: Callable[[str, str], int],
+    ) -> None:
+        self.executor = executor
+        self.usage = usage
+        self.pricebook = pricebook
+        self._estimar = estimador  # estimate_tokens(text, model) del gateway
+
+    async def open(
+        self, http: httpx.AsyncClient, backend: BackendConfig, payload: dict[str, Any]
+    ):
+        """Abre el stream y espera el primer chunk (permite fallback temprano)."""
+
+        async def _intento():
+            agen = stream_chat_completions(http, backend, payload)
+            try:
+                primero = await agen.__anext__()
+            except StopAsyncIteration:
+                raise BackendHTTPError(backend.name, 502, "stream vacío") from None
+            return agen, primero
+
+        return await self.executor.with_retries(_intento, backend)
+
+    async def relay(
+        self,
+        alias: str,
+        backend: BackendConfig,
+        ab_group: str | None,
+        auth: AuthContext,
+        agen,
+        primero: str,
+        t0: float,
+        mensajes_originales: list[dict[str, Any]],
+        permiso: BreakerPermit,
+    ):
+        """Reenvía los chunks SSE tal cual, acumulando usage/telemetría.
+
+        Nota: una vez iniciado el stream ya no hay fallback posible; si el
+        backend se corta a mitad, el cliente recibe un chunk de error OpenAI
+        y la señal final [DONE] para poder distinguir el truncamiento.
+        """
+        uso: dict[str, int] | None = None
+        partes_out: list[str] = []
+        ok = True
+
+        def _procesar(chunk: str) -> None:
+            nonlocal uso
+            if chunk == "[DONE]":
+                return
+            try:
+                data = json.loads(chunk)
+            except json.JSONDecodeError:
+                return
+            if isinstance(data.get("usage"), dict):
+                uso = data["usage"]
+            for eleccion in data.get("choices") or []:
+                delta = eleccion.get("delta") or {}
+                contenido = delta.get("content")
+                if isinstance(contenido, str):
+                    partes_out.append(contenido)
+
+        try:
+            _procesar(primero)
+            yield primero
+            async for chunk in agen:
+                _procesar(chunk)
+                yield chunk
+        except (httpx.TransportError, BackendHTTPError) as exc:
+            ok = False
+            self.executor.failure(backend, permiso)
+            logger.error(
+                "stream interrumpido a mitad", extra={"backend": backend.name, "error": str(exc)}
+            )
+            yield json.dumps(
+                {
+                    "error": {
+                        "message": f"Stream interrumpido por el backend {backend.name}.",
+                        "type": "upstream_error",
+                        "code": "stream_interrupted",
+                    }
+                },
+                ensure_ascii=False,
+            )
+            yield "[DONE]"
+        finally:
+            latencia = time.perf_counter() - t0
+            if ok:
+                self.executor.success(backend, permiso)
+            if uso:
+                tokens_in = int(uso.get("prompt_tokens", 0))
+                tokens_out = int(uso.get("completion_tokens", 0))
+            else:
+                texto_entrada = " ".join(
+                    str(m.get("content", "")) for m in mensajes_originales
+                )
+                texto_salida = "".join(partes_out)
+                tokens_in = self._estimar(texto_entrada, backend.model)
+                tokens_out = self._estimar(texto_salida, backend.model) if texto_salida else 0
+            coste = self.pricebook.cost_eur(backend.model, tokens_in, tokens_out)
+            self.usage.observe(
+                alias,
+                backend.name,
+                status="ok" if ok else "error",
+                latency_s=latencia,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                cost_eur=coste,
+            )
+            await self.usage.record(
+                auth,
+                alias=alias,
+                backend=backend.name,
+                model=backend.model,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                cost_eur=coste,
+                latency_ms=latencia * 1000.0,
+                ab_group=ab_group,
+            )

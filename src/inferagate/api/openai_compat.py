@@ -3,11 +3,14 @@
 Passthrough fiel del contrato OpenAI: el gateway solo reescribe `model`
 (alias → modelo real del backend elegido) y añade cabeceras informativas
 `X-InferaGate-*`. El resto del payload y de la respuesta viaja sin tocar.
+
+El Gateway orquesta; la mecánica vive en componentes propios:
+`BackendExecutor` (breaker + reintentos), `UsageRecorder` (métricas + ledger
+pendiente + fila usage) y `StreamRelay` (reenvío SSE con contabilidad).
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import threading
@@ -20,20 +23,20 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from sse_starlette.sse import EventSourceResponse
 
+from inferagate.api.execution import BackendExecutor
+from inferagate.api.streaming import StreamRelay
+from inferagate.api.usage import UsageRecorder
 from inferagate.auth.middleware import AuthContext, PendingSpend
 from inferagate.cache.exact import build_key, should_cache
 from inferagate.config import BackendConfig
-from inferagate.db import Usage
 from inferagate.guardrails import GuardrailBlocked
 from inferagate.guardrails.injection import apply_injection
 from inferagate.guardrails.pii import apply_pii
-from inferagate.routing.breaker import BreakerPermit
 from inferagate.routing.providers.openai_like import (
     BackendClientError,
     BackendHTTPError,
     chat_completions,
     embeddings,
-    stream_chat_completions,
 )
 from inferagate.routing.router import UnknownAliasError
 from inferagate.telemetry import metrics
@@ -111,70 +114,13 @@ class Gateway:
         self.http = http_client
         self.session_factory = session_factory
         self.pending_spend = pending_spend if pending_spend is not None else PendingSpend()
+        self.usage = UsageRecorder(session_factory, self.pending_spend)
+        self.executor = BackendExecutor(
+            breakers, settings.retry_max_attempts, settings.retry_backoff_base
+        )
+        self.stream_relay = StreamRelay(self.executor, self.usage, pricebook, estimate_tokens)
 
     # ------------------------------------------------------------------ utils
-
-    async def _record_usage(
-        self,
-        auth: AuthContext,
-        *,
-        alias: str,
-        backend: str,
-        model: str,
-        tokens_in: int,
-        tokens_out: int,
-        cost_eur: float,
-        latency_ms: float,
-        cached: bool = False,
-        ab_group: str | None = None,
-    ) -> None:
-        """Persiste la fila de uso en threadpool (no bloquea el event loop).
-
-        Mientras la fila no está confirmada, el coste vive en `pending_spend`
-        para que el corte de presupuesto lo vea aunque la escritura tarde.
-        """
-
-        def _insertar() -> None:
-            with self.session_factory() as session:
-                session.add(
-                    Usage(
-                        key_id=auth.key_id,
-                        alias=alias,
-                        backend=backend,
-                        model=model,
-                        tokens_in=tokens_in,
-                        tokens_out=tokens_out,
-                        cost_eur=cost_eur,
-                        latency_ms=latency_ms,
-                        cached=cached,
-                        ab_group=ab_group,
-                    )
-                )
-                session.commit()
-
-        self.pending_spend.add(auth.key_id, cost_eur)
-        try:
-            await to_thread.run_sync(_insertar)
-        finally:
-            self.pending_spend.discard(auth.key_id, cost_eur)
-
-    async def _con_reintentos(self, llamada, backend: BackendConfig):
-        """Reintentos con backoff exponencial ante timeout/transporte/5xx."""
-        intentos = self.settings.retry_max_attempts + 1
-        ultima: Exception | None = None
-        for i in range(intentos):
-            try:
-                return await llamada()
-            except (httpx.TransportError, BackendHTTPError) as exc:
-                ultima = exc
-                logger.warning(
-                    "fallo de backend, se reintenta",
-                    extra={"backend": backend.name, "intento": i + 1, "error": str(exc)},
-                )
-                if i < intentos - 1:
-                    await asyncio.sleep(self.settings.retry_backoff_base * (2**i))
-        assert ultima is not None  # intentos >= 1: siempre hay una última excepción
-        raise ultima  # agotados los reintentos de este backend
 
     def _log_prompt(self, alias: str, contenido: Any) -> None:
         """Contenido del prompt en DEBUG, SOLO si IG_LOG_PROMPTS=true.
@@ -235,8 +181,8 @@ class Gateway:
             return None
 
         self.exact_cache.record_savings(float(entrada.get("cost_eur", 0.0)))
-        metrics.REQUESTS_TOTAL.labels(alias=alias, backend=f"cache-{origen}", status="cached").inc()
-        await self._record_usage(
+        self.usage.count_cached(alias, origen)
+        await self.usage.record(
             auth,
             alias=alias,
             backend=f"cache-{origen}",
@@ -268,29 +214,26 @@ class Gateway:
 
         intentado = False
         for backend in chain:
-            breaker = self.breakers.get(backend.name)
-            permiso = breaker.allow_request()
+            permiso = self.executor.permit(backend)
             if permiso is None:
                 logger.info("breaker abierto, se omite backend", extra={"backend": backend.name})
                 continue
             intentado = True
             t0 = time.perf_counter()
             try:
-                resp = await self._con_reintentos(
+                resp = await self.executor.with_retries(
                     lambda b=backend: chat_completions(self.http, b, payload), backend
                 )
             except (httpx.TransportError, BackendHTTPError) as exc:
-                breaker.record_failure(permiso)
-                metrics.REQUESTS_TOTAL.labels(
-                    alias=alias, backend=backend.name, status="error"
-                ).inc()
+                self.executor.failure(backend, permiso)
+                self.usage.count_error(alias, backend.name)
                 logger.warning(
                     "backend agotado, fallback al siguiente",
                     extra={"backend": backend.name, "error": str(exc)},
                 )
                 continue
 
-            breaker.record_success(permiso)
+            self.executor.success(backend, permiso)
             latencia = time.perf_counter() - t0
 
             if resp.status_code >= 400:  # 4xx: error del cliente, passthrough sin fallback
@@ -306,17 +249,16 @@ class Gateway:
             tokens_out = int(uso.get("completion_tokens", 0))
             coste = self.pricebook.cost_eur(backend.model, tokens_in, tokens_out)
 
-            metrics.REQUEST_LATENCY.labels(alias=alias, backend=backend.name).observe(latencia)
-            metrics.REQUESTS_TOTAL.labels(alias=alias, backend=backend.name, status="ok").inc()
-            metrics.TOKENS_TOTAL.labels(
-                alias=alias, backend=backend.name, direction="in"
-            ).inc(tokens_in)
-            metrics.TOKENS_TOTAL.labels(
-                alias=alias, backend=backend.name, direction="out"
-            ).inc(tokens_out)
-            metrics.COST_EUR_TOTAL.labels(alias=alias, backend=backend.name).inc(coste)
-
-            await self._record_usage(
+            self.usage.observe(
+                alias,
+                backend.name,
+                status="ok",
+                latency_s=latencia,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                cost_eur=coste,
+            )
+            await self.usage.record(
                 auth,
                 alias=alias,
                 backend=backend.name,
@@ -367,19 +309,6 @@ class Gateway:
 
     # -------------------------------------------------------------- streaming
 
-    async def _abrir_stream(self, backend: BackendConfig, payload: dict[str, Any]):
-        """Abre el stream y espera el primer chunk (permite fallback temprano)."""
-
-        async def _intento():
-            agen = stream_chat_completions(self.http, backend, payload)
-            try:
-                primero = await agen.__anext__()
-            except StopAsyncIteration:
-                raise BackendHTTPError(backend.name, 502, "stream vacío") from None
-            return agen, primero
-
-        return await self._con_reintentos(_intento, backend)
-
     async def _chat_stream(
         self,
         alias: str,
@@ -392,25 +321,22 @@ class Gateway:
         t0 = time.perf_counter()
         intentado = False
         for backend in chain:
-            breaker = self.breakers.get(backend.name)
-            permiso = breaker.allow_request()
+            permiso = self.executor.permit(backend)
             if permiso is None:
                 continue
             intentado = True
             try:
-                agen, primero = await self._abrir_stream(backend, payload)
+                agen, primero = await self.stream_relay.open(self.http, backend, payload)
             except BackendClientError as exc:
                 try:
                     cuerpo = json.loads(exc.body)
                 except json.JSONDecodeError:
                     cuerpo = {"error": {"message": exc.body, "type": "upstream_error"}}
-                breaker.record_success(permiso)  # 4xx no es un fallo del backend
+                self.executor.success(backend, permiso)  # 4xx no es un fallo del backend
                 return JSONResponse(cuerpo, status_code=exc.status_code)
             except (httpx.TransportError, BackendHTTPError) as exc:
-                breaker.record_failure(permiso)
-                metrics.REQUESTS_TOTAL.labels(
-                    alias=alias, backend=backend.name, status="error"
-                ).inc()
+                self.executor.failure(backend, permiso)
+                self.usage.count_error(alias, backend.name)
                 logger.warning(
                     "stream no disponible, fallback",
                     extra={"backend": backend.name, "error": str(exc)},
@@ -420,7 +346,7 @@ class Gateway:
             ttft = time.perf_counter() - t0
             metrics.TTFT.labels(alias=alias, backend=backend.name).observe(ttft)
 
-            generador = self._reenviar_stream(
+            generador = self.stream_relay.relay(
                 alias, backend, ab_group, auth, agen, primero, t0, mensajes_originales, permiso
             )
             return EventSourceResponse(
@@ -441,106 +367,6 @@ class Gateway:
             "upstream_error",
             "all_backends_failed",
         )
-
-    async def _reenviar_stream(
-        self,
-        alias: str,
-        backend: BackendConfig,
-        ab_group: str | None,
-        auth: AuthContext,
-        agen,
-        primero: str,
-        t0: float,
-        mensajes_originales: list[dict[str, Any]],
-        permiso: BreakerPermit,
-    ):
-        """Reenvía los chunks SSE tal cual, acumulando usage/telemetría.
-
-        Nota: una vez iniciado el stream ya no hay fallback posible; si el
-        backend se corta a mitad, el cliente recibe un chunk de error OpenAI
-        y la señal final [DONE] para poder distinguir el truncamiento.
-        """
-        uso: dict[str, int] | None = None
-        partes_out: list[str] = []
-        ok = True
-
-        def _procesar(chunk: str) -> None:
-            nonlocal uso
-            if chunk == "[DONE]":
-                return
-            try:
-                data = json.loads(chunk)
-            except json.JSONDecodeError:
-                return
-            if isinstance(data.get("usage"), dict):
-                uso = data["usage"]
-            for eleccion in data.get("choices") or []:
-                delta = eleccion.get("delta") or {}
-                contenido = delta.get("content")
-                if isinstance(contenido, str):
-                    partes_out.append(contenido)
-
-        try:
-            _procesar(primero)
-            yield primero
-            async for chunk in agen:
-                _procesar(chunk)
-                yield chunk
-        except (httpx.TransportError, BackendHTTPError) as exc:
-            ok = False
-            breaker = self.breakers.get(backend.name)
-            breaker.record_failure(permiso)
-            logger.error(
-                "stream interrumpido a mitad", extra={"backend": backend.name, "error": str(exc)}
-            )
-            yield json.dumps(
-                {
-                    "error": {
-                        "message": f"Stream interrumpido por el backend {backend.name}.",
-                        "type": "upstream_error",
-                        "code": "stream_interrupted",
-                    }
-                },
-                ensure_ascii=False,
-            )
-            yield "[DONE]"
-        finally:
-            latencia = time.perf_counter() - t0
-            if ok:
-                self.breakers.get(backend.name).record_success(permiso)
-            if uso:
-                tokens_in = int(uso.get("prompt_tokens", 0))
-                tokens_out = int(uso.get("completion_tokens", 0))
-            else:
-                texto_entrada = " ".join(
-                    str(m.get("content", "")) for m in mensajes_originales
-                )
-                texto_salida = "".join(partes_out)
-                tokens_in = estimate_tokens(texto_entrada, backend.model)
-                tokens_out = estimate_tokens(texto_salida, backend.model) if texto_salida else 0
-            coste = self.pricebook.cost_eur(backend.model, tokens_in, tokens_out)
-            metrics.REQUEST_LATENCY.labels(alias=alias, backend=backend.name).observe(latencia)
-            metrics.REQUESTS_TOTAL.labels(
-                alias=alias, backend=backend.name, status="ok" if ok else "error"
-            ).inc()
-            metrics.TOKENS_TOTAL.labels(alias=alias, backend=backend.name, direction="in").inc(
-                tokens_in
-            )
-            metrics.TOKENS_TOTAL.labels(alias=alias, backend=backend.name, direction="out").inc(
-                tokens_out
-            )
-            metrics.COST_EUR_TOTAL.labels(alias=alias, backend=backend.name).inc(coste)
-            await self._record_usage(
-                auth,
-                alias=alias,
-                backend=backend.name,
-                model=backend.model,
-                tokens_in=tokens_in,
-                tokens_out=tokens_out,
-                cost_eur=coste,
-                latency_ms=latencia * 1000.0,
-                ab_group=ab_group,
-            )
 
     # ------------------------------------------------------------- embeddings
 
@@ -570,28 +396,25 @@ class Gateway:
 
         intentado = False
         for backend in chain:
-            breaker = self.breakers.get(backend.name)
-            permiso = breaker.allow_request()
+            permiso = self.executor.permit(backend)
             if permiso is None:
                 continue
             intentado = True
             t0 = time.perf_counter()
             try:
-                resp = await self._con_reintentos(
+                resp = await self.executor.with_retries(
                     lambda b=backend: embeddings(self.http, b, payload), backend
                 )
             except (httpx.TransportError, BackendHTTPError) as exc:
-                breaker.record_failure(permiso)
-                metrics.REQUESTS_TOTAL.labels(
-                    alias=alias, backend=backend.name, status="error"
-                ).inc()
+                self.executor.failure(backend, permiso)
+                self.usage.count_error(alias, backend.name)
                 logger.warning(
                     "backend de embeddings falló, fallback",
                     extra={"backend": backend.name, "error": str(exc)},
                 )
                 continue
 
-            breaker.record_success(permiso)
+            self.executor.success(backend, permiso)
             latencia = time.perf_counter() - t0
             if resp.status_code >= 400:
                 try:
@@ -604,13 +427,16 @@ class Gateway:
             uso = data.get("usage") or {}
             tokens_in = int(uso.get("prompt_tokens", 0))
             coste = self.pricebook.cost_eur(backend.model, tokens_in, 0)
-            metrics.REQUEST_LATENCY.labels(alias=alias, backend=backend.name).observe(latencia)
-            metrics.REQUESTS_TOTAL.labels(alias=alias, backend=backend.name, status="ok").inc()
-            metrics.TOKENS_TOTAL.labels(alias=alias, backend=backend.name, direction="in").inc(
-                tokens_in
+            self.usage.observe(
+                alias,
+                backend.name,
+                status="ok",
+                latency_s=latencia,
+                tokens_in=tokens_in,
+                tokens_out=None,  # embeddings no emite dirección de salida
+                cost_eur=coste,
             )
-            metrics.COST_EUR_TOTAL.labels(alias=alias, backend=backend.name).inc(coste)
-            await self._record_usage(
+            await self.usage.record(
                 auth,
                 alias=alias,
                 backend=backend.name,

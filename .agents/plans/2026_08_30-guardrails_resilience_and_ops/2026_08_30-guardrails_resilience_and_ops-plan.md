@@ -17,8 +17,8 @@ implemented_by:
     version: "5"
     reasoning_effort: "high"
 
-last_implementation_at: "2026-08-30T10:18:38Z"
-has_completed_all_phases: "false"
+last_implementation_at: "2026-09-01T07:55:55Z"
+has_completed_all_phases: "true"
 ---
 
 # Guardrails, resilience and ops
@@ -178,13 +178,13 @@ Public contracts:
 
 To-do:
 
-- [ ] Extract `BackendExecutor`, `UsageRecorder` and `StreamRelay`, removing the duplicated breaker/retry/metrics/usage patterns across chat, stream and embeddings.
-- [ ] Keep `Gateway.__init__` and all HTTP contracts unchanged; run `graft callers` on moved symbols to catch stragglers.
-- [ ] Verify the changes in terms of typechecking, linting and tests using the project's verification command (`ruff check src tests scripts benchmarks && mypy src && pytest -v`). Fix issues if any.
-- [ ] STOP. Present the changes to the user for review and suggest commit messages. Do NOT proceed to the next phase until the user explicitly asks.
+- [x] Extract `BackendExecutor`, `UsageRecorder` and `StreamRelay`, removing the duplicated breaker/retry/metrics/usage patterns across chat, stream and embeddings.
+- [x] Keep `Gateway.__init__` and all HTTP contracts unchanged; run `graft callers` on moved symbols to catch stragglers.
+- [x] Verify the changes in terms of typechecking, linting and tests using the project's verification command (`ruff check src tests scripts benchmarks && mypy src && pytest -v`). Fix issues if any.
+- [x] STOP. Present the changes to the user for review and suggest commit messages. Do NOT proceed to the next phase until the user explicitly asks.
 
 ## Next step
 
-Implement Phase 7: Gateway decomposition.
+All phases complete. Review the Phase 7 changes and commit them to close the plan.
 
-Secrets stay dark, every cent accounted: 🕯️ 🗝️ 📊 🎫 🧱 🛡️ 🗺️ < 🐢 💨 (Turbotuga™, [Codely](https://codely.com)'s mascot).
+The map is walked, the gateway stands in order: 🏆 🕯️ 🗝️ 📊 🎫 🧱 🛡️ 🗺️ < 🐢 💨 (Turbotuga™, [Codely](https://codely.com)'s mascot).
