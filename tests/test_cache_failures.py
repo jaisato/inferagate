@@ -95,3 +95,9 @@ async def test_gateway_continues_when_cache_fails(test_settings):
     assert r.status_code == 200
     assert json.loads(r.text)["choices"][0]["message"]["content"] == "¡Hola!"
     assert r.headers["x-inferagate-cache"] == "miss"
+
+
+async def test_invalid_utf8_and_non_object_cache_values_are_misses():
+    for raw in [b"\xff", "[]", "42", '"text"']:
+        cache = ExactCache(RedisConDatos(raw))
+        assert await cache.get("igcache:corrupt") is None

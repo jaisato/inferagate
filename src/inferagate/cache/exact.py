@@ -73,6 +73,12 @@ def build_key(model_real: str, payload: dict[str, Any]) -> str:
 
 def should_cache(payload: dict[str, Any], settings: Settings) -> bool:
     """Política de cacheo: determinista (T baja), no-stream, una sola respuesta."""
+    # Both caches normalize text only; multimodal parts and tool metadata
+    # must reach the provider instead of colliding with a different request.
+    if any(not isinstance(message.get("content"), str)
+           or set(message) - {"role", "content"}
+           for message in payload.get("messages", [])):
+        return False
     if not settings.cache_enabled:
         return False
     if payload.get("stream"):
@@ -104,11 +110,11 @@ class ExactCache:
         if not crudo:
             CACHE_EVENTS.labels(cache="exact", result="miss").inc()
             return None
-        if isinstance(crudo, bytes):
-            crudo = crudo.decode("utf-8")
         try:
             entrada = json.loads(crudo)
-        except json.JSONDecodeError as exc:  # entrada corrupta → como si fuese miss
+            if not isinstance(entrada, dict):
+                raise ValueError("Cache entry must be an object")
+        except (ValueError, TypeError) as exc:  # entrada corrupta → como si fuese miss
             logger.warning(
                 "entrada de caché exacta corrupta, se descarta", extra={"error": str(exc)}
             )

@@ -74,3 +74,19 @@ def test_politica_cachea_determinista_no_stream():
 def test_politica_respeta_flag_global():
     apagado = Settings(cache_enabled=False)
     assert not should_cache(_payload(temperature=0.0), apagado)
+
+
+def test_multimodal_requests_bypass_text_only_caches():
+    for image in ["https://example.test/a.png", "https://example.test/b.png"]:
+        payload = _payload(messages=[{"role": "user", "content": [
+            {"type": "text", "text": "describe"},
+            {"type": "image_url", "image_url": {"url": image}},
+        ]}])
+        assert not should_cache(payload, AJUSTES)
+
+
+def test_tool_and_named_messages_bypass_text_only_caches():
+    for metadata in [{"name": "Alice"}, {"tool_call_id": "call-1"}, {"tool_calls": []}]:
+        assert not should_cache(_payload(messages=[{
+            "role": "assistant", "content": "result", **metadata
+        }]), AJUSTES)
