@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 from typing import Any
 
@@ -88,6 +89,21 @@ def should_cache(payload: dict[str, Any], settings: Settings) -> bool:
     return int(payload.get("n", 1)) == 1
 
 
+def valid_entry(entry: Any) -> bool:
+    """Validate persisted cache data before response and usage accounting."""
+    if not isinstance(entry, dict) or not isinstance(entry.get("response"), dict):
+        return False
+    for field in ("tokens_in", "tokens_out"):
+        value = entry.get(field, 0)
+        if type(value) is not int or not 0 <= value <= 2**63 - 1:
+            return False
+    cost = entry.get("cost_eur", 0.0)
+    try:
+        return type(cost) in (int, float) and math.isfinite(cost) and cost >= 0
+    except OverflowError:
+        return False
+
+
 class ExactCache:
     """Fachada async sobre Redis con degradación elegante si no está disponible.
 
@@ -112,8 +128,8 @@ class ExactCache:
             return None
         try:
             entrada = json.loads(crudo)
-            if not isinstance(entrada, dict):
-                raise ValueError("Cache entry must be an object")
+            if not valid_entry(entrada):
+                raise ValueError("Invalid cache response or usage fields")
         except (ValueError, TypeError) as exc:  # entrada corrupta → como si fuese miss
             logger.warning(
                 "entrada de caché exacta corrupta, se descarta", extra={"error": str(exc)}

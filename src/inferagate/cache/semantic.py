@@ -18,7 +18,7 @@ import time
 import uuid
 from typing import Any
 
-from inferagate.cache.exact import normalize_messages, relevant_params
+from inferagate.cache.exact import normalize_messages, relevant_params, valid_entry
 from inferagate.settings import Settings
 from inferagate.telemetry.metrics import CACHE_EVENTS, CACHE_SAVED_EUR
 
@@ -104,13 +104,16 @@ class SemanticCache:
             return None
         try:
             vector = self._embed(conversation_text(payload))
-            hits = self._client.search(
+            options = dict(
                 collection_name=self._settings.semantic_collection,
-                query_vector=vector,
                 limit=3,
                 score_threshold=self._settings.semantic_cache_threshold,
                 with_payload=True,
             )
+            if hasattr(self._client, "query_points"):
+                hits = self._client.query_points(query=vector, **options).points
+            else:
+                hits = self._client.search(query_vector=vector, **options)
         except Exception as exc:
             logger.warning("búsqueda semántica falló", extra={"error": str(exc)})
             CACHE_EVENTS.labels(cache="semantic", result="error").inc()
@@ -121,6 +124,7 @@ class SemanticCache:
             if (
                 almacenado.get("model") == model_real
                 and almacenado.get("params") == params
+                and valid_entry(almacenado.get("entry"))
             ):
                 CACHE_EVENTS.labels(cache="semantic", result="hit").inc()
                 return almacenado.get("entry")

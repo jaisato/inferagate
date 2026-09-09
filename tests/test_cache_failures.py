@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 
+import pytest
 import respx
 from httpx import ASGITransport, AsyncClient, Response
 from prometheus_client import REGISTRY
@@ -101,3 +102,8 @@ async def test_invalid_utf8_and_non_object_cache_values_are_misses():
     for raw in [b"\xff", "[]", "42", '"text"']:
         cache = ExactCache(RedisConDatos(raw))
         assert await cache.get("igcache:corrupt") is None
+
+
+@pytest.mark.parametrize("entry", [{}, {"response": []}, {"response": {}, "tokens_in": "broken"}, {"response": {}, "cost_eur": float("nan")}, {"response": {}, "tokens_out": -1}])
+async def test_corrupt_cache_schema_is_a_miss(entry):
+    assert await ExactCache(RedisConDatos(json.dumps(entry))).get("key") is None

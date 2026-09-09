@@ -198,3 +198,46 @@ def test_store_failure_increments_error_metric(monkeypatch):
     antes = _metrica("error")
     cache.store("model-a", _payload(), {"response": {}})  # no debe lanzar
     assert _metrica("error") == antes + 1
+
+
+def test_query_points_only_client_can_return_cached_response(monkeypatch):
+    cache, _ = _cache_listo(monkeypatch)
+    payload = _payload("hola", temperature=0.0)
+    entry = {"response": {"id": "cached"}, "tokens_in": 2}
+    class QueryClient:
+        def query_points(self, **kwargs):
+            assert kwargs["query"] == [1.0, 0.0]
+            return types.SimpleNamespace(points=[HitFalso(1.0, {
+                "model": "model-a", "params": relevant_params(payload), "entry": entry
+            })])
+    cache._client = QueryClient()
+    assert cache.lookup("model-a", payload) == entry
+
+
+def test_semantic_cache_ignores_corrupt_entry_and_uses_next_hit(monkeypatch):
+    cache, qdrant = _cache_listo(monkeypatch)
+    payload = _payload()
+    good = {"response": {"id": "good"}}
+    qdrant.search_hits = [HitFalso(1.0, {
+        "model": "model-a", "params": relevant_params(payload), "entry": entry
+    }) for entry in [{"response": {}, "tokens_in": "broken"}, good]]
+    assert cache.lookup("model-a", payload) == good
+
+
+def test_round_trip_with_real_in_memory_qdrant():
+    import pytest
+    qdrant = pytest.importorskip("qdrant_client")
+    from qdrant_client import models
+    settings = Settings(semantic_cache_enabled=True)
+    client = qdrant.QdrantClient(":memory:")
+    try:
+        client.create_collection(settings.semantic_collection,
+            vectors_config=models.VectorParams(size=2, distance=models.Distance.COSINE))
+        cache = SemanticCache(settings)
+        cache._client, cache._embedder, cache._ready = client, EmbedderFalso(), True
+        payload = _payload("same query", temperature=0.0)
+        entry = {"response": {"id": "round-trip"}, "tokens_in": 2}
+        cache.store("model-a", payload, entry)
+        assert cache.lookup("model-a", payload) == entry
+    finally:
+        client.close()
