@@ -136,6 +136,8 @@ def ab_summary(
 
     por_grupo: dict[str, list[tuple[float, int, int, float, bool]]] = {}
     for grupo, latencia, tokens_in, tokens_out, coste, cached in filas:
+        if grupo is None:  # la consulta ya los excluye; aquí se hace explícito para mypy
+            continue
         por_grupo.setdefault(grupo, []).append((latencia, tokens_in, tokens_out, coste, cached))
 
     resumen: dict[str, dict[str, float]] = {}

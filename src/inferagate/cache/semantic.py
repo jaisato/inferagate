@@ -8,6 +8,9 @@ con un aviso. Diseño (ver ADR-0003):
   umbral 0.95 (configurable).
 - Un hit solo es válido si los *parámetros relevantes* y el modelo real
   coinciden exactamente con los de la entrada almacenada (compatibilidad).
+- Aislamiento por API key: cada entrada guarda el ámbito de la clave que la
+  generó (`scope`, con índice de tenant en Qdrant) y la búsqueda filtra por él;
+  una clave nunca recibe respuestas de otra ni puede sondear qué preguntó otra.
 - Contadores hit/miss y ahorro € acumulado en métricas Prometheus.
 """
 
@@ -18,11 +21,13 @@ import time
 import uuid
 from typing import Any
 
-from inferagate.cache.exact import normalize_messages, relevant_params
+from inferagate.cache.exact import normalize_messages, relevant_params, valid_entry
 from inferagate.settings import Settings
 from inferagate.telemetry.metrics import CACHE_EVENTS, CACHE_SAVED_EUR
 
 logger = logging.getLogger("inferagate.cache.semantic")
+
+SCOPE_FIELD = "scope"  # payload con el ámbito (API key) de cada entrada
 
 
 def conversation_text(payload: dict[str, Any]) -> str:
@@ -31,6 +36,22 @@ def conversation_text(payload: dict[str, Any]) -> str:
         f"{m['role']}: {m['content']}" for m in normalize_messages(payload.get("messages", []))
     ]
     return "\n".join(partes)
+
+
+def _scope_filter(scope: str | None) -> Any:
+    """Filtro de Qdrant que limita la búsqueda al ámbito de la clave llamante.
+
+    None (ámbito anónimo) solo casa con entradas guardadas sin clave; las
+    anteriores al aislamiento (sin campo `scope`) no casan con ningún ámbito.
+    """
+    from qdrant_client import models  # lazy
+
+    condicion: models.Condition
+    if scope is None:
+        condicion = models.IsNullCondition(is_null=models.PayloadField(key=SCOPE_FIELD))
+    else:
+        condicion = models.FieldCondition(key=SCOPE_FIELD, match=models.MatchValue(value=scope))
+    return models.Filter(must=[condicion])
 
 
 class SemanticCache:
@@ -85,6 +106,14 @@ class SemanticCache:
                         size=dim, distance=models.Distance.COSINE
                     ),
                 )
+            # Índice de tenant (Qdrant >= 1.11) para el filtro por clave de lookup().
+            self._client.create_payload_index(
+                collection_name=self._settings.semantic_collection,
+                field_name=SCOPE_FIELD,
+                field_schema=models.KeywordIndexParams(
+                    type=models.KeywordIndexType.KEYWORD, is_tenant=True
+                ),
+            )
             self._ready = True
             return True
         except Exception as exc:  # Qdrant caído → cooldown y reintento, gateway vivo
@@ -98,19 +127,25 @@ class SemanticCache:
     def _embed(self, texto: str) -> list[float]:
         return list(next(iter(self._embedder.embed([texto]))))
 
-    def lookup(self, model_real: str, payload: dict[str, Any]) -> dict[str, Any] | None:
-        """Busca una respuesta compatible por similitud. None si miss."""
+    def lookup(
+        self, model_real: str, payload: dict[str, Any], scope: str | None = None
+    ) -> dict[str, Any] | None:
+        """Busca una respuesta compatible por similitud en el ámbito `scope`. None si miss."""
         if not self._ensure():
             return None
         try:
             vector = self._embed(conversation_text(payload))
-            hits = self._client.search(
+            options = dict(
                 collection_name=self._settings.semantic_collection,
-                query_vector=vector,
+                query_filter=_scope_filter(scope),
                 limit=3,
                 score_threshold=self._settings.semantic_cache_threshold,
                 with_payload=True,
             )
+            if hasattr(self._client, "query_points"):
+                hits = self._client.query_points(query=vector, **options).points
+            else:
+                hits = self._client.search(query_vector=vector, **options)
         except Exception as exc:
             logger.warning("búsqueda semántica falló", extra={"error": str(exc)})
             CACHE_EVENTS.labels(cache="semantic", result="error").inc()
@@ -119,16 +154,24 @@ class SemanticCache:
         for hit in hits:
             almacenado = hit.payload or {}
             if (
-                almacenado.get("model") == model_real
+                almacenado.get(SCOPE_FIELD) == scope  # además del filtro de Qdrant
+                and almacenado.get("model") == model_real
                 and almacenado.get("params") == params
+                and valid_entry(almacenado.get("entry"))
             ):
                 CACHE_EVENTS.labels(cache="semantic", result="hit").inc()
                 return almacenado.get("entry")
         CACHE_EVENTS.labels(cache="semantic", result="miss").inc()
         return None
 
-    def store(self, model_real: str, payload: dict[str, Any], entry: dict[str, Any]) -> None:
-        """Guarda la respuesta con sus parámetros para el chequeo de compatibilidad."""
+    def store(
+        self,
+        model_real: str,
+        payload: dict[str, Any],
+        entry: dict[str, Any],
+        scope: str | None = None,
+    ) -> None:
+        """Guarda la respuesta con su ámbito y sus parámetros (aislamiento y compatibilidad)."""
         if not self._ensure():
             return
         from qdrant_client import models  # lazy
@@ -141,6 +184,7 @@ class SemanticCache:
                         id=str(uuid.uuid4()),
                         vector=self._embed(conversation_text(payload)),
                         payload={
+                            SCOPE_FIELD: scope,
                             "model": model_real,
                             "params": relevant_params(payload),
                             "entry": entry,

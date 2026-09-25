@@ -1,7 +1,7 @@
 # InferaGate — LLM Gateway OpenAI-compatible y plataforma LLMOps
 
-[![CI](https://github.com/jairosarabia/inferagate/actions/workflows/ci.yml/badge.svg)](https://github.com/jairosarabia/inferagate/actions/workflows/ci.yml)
-[![Canary](https://github.com/jairosarabia/inferagate/actions/workflows/canary.yml/badge.svg)](https://github.com/jairosarabia/inferagate/actions/workflows/canary.yml)
+[![CI](https://github.com/jaisato/inferagate/actions/workflows/ci.yml/badge.svg)](https://github.com/jaisato/inferagate/actions/workflows/ci.yml)
+[![Canary](https://github.com/jaisato/inferagate/actions/workflows/canary.yml/badge.svg)](https://github.com/jaisato/inferagate/actions/workflows/canary.yml)
 [![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-green.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](pyproject.toml)
 
@@ -70,6 +70,13 @@ Otras decisiones de implementación:
   cual); solo 5xx/timeout disparan reintentos y salto al siguiente backend.
 - **Política de cacheo conservadora**: solo no-stream, `temperature <= 0.2` y
   `n == 1`. La clave canónica normaliza whitespace y orden de parámetros.
+- **Cachés aisladas por API key**: la clave exacta incluye el ámbito de la API
+  key y cada entrada semántica lo guarda (filtro e índice de tenant en Qdrant),
+  así que una clave nunca recibe respuestas generadas para otra ni puede sondear
+  qué preguntó otra. `/v1/*` no tiene modo sin autenticación, así que no hay
+  caché compartida; a cambio, dos claves con el mismo prompt no comparten
+  aciertos. Las entradas previas a este aislamiento no se sirven nunca: Redis
+  las expira por TTL y la colección de Qdrant puede borrarse para liberar sitio.
 - **Privacidad por defecto**: los logs JSON nunca incluyen contenido de
   prompts (flag `IG_LOG_PROMPTS` solo para depuración local).
 
@@ -78,15 +85,16 @@ Otras decisiones de implementación:
 - **Docker + Docker Compose** (stack completo) o **Python 3.12** (solo gateway).
 - Opcional GPU NVIDIA (perfil `gpu` con Ollama para backends locales); sin GPU
   el gateway enruta a proveedores API (Groq/Mistral/OpenRouter) con sus claves.
-- Puertos locales: gateway `8000`, Redis `6381`, Postgres `5436`, Qdrant
-  `6353` (perfil `semantic`), Prometheus `9090`, Grafana `3000`.
+- Puertos locales (solo en `127.0.0.1`): gateway `8000`, Redis `6381`,
+  Postgres `5436`, Qdrant `6353` (perfil `semantic`), Prometheus `9090`,
+  Grafana `3000`.
 
 ## Puesta en marcha local paso a paso
 
 ```bash
 # 1) Clonar y preparar configuración
-git clone https://github.com/jairosarabia/inferagate && cd inferagate
-cp .env.example .env          # completa POSTGRES_PASSWORD y claves de proveedor
+git clone https://github.com/jaisato/inferagate && cd inferagate
+cp .env.example .env          # cambia los CHANGE_ME y añade claves de proveedor
 
 # 2) Levantar el stack (gateway + redis + postgres + prometheus + grafana)
 make up
@@ -286,8 +294,9 @@ la priorizan.
 
 ```bash
 # En el VPS (una vez): clonar, copiar .env de producción y levantar
-git clone https://github.com/jairosarabia/inferagate ~/inferagate
-cd ~/inferagate && cp .env.example .env && vim .env
+git clone https://github.com/jaisato/inferagate ~/inferagate
+cd ~/inferagate && cp .env.example .env
+vim .env    # POSTGRES_PASSWORD, REDIS_PASSWORD, GRAFANA_ADMIN_PASSWORD: openssl rand -hex 32
 docker compose up -d
 docker compose exec gateway python scripts/create_key.py --name normarag --budget 20
 ```
@@ -306,16 +315,39 @@ test de `/health` por SSH.
 | `VPS_USER` | deploy-vps | Usuario SSH de despliegue |
 | `VPS_SSH_KEY` | deploy-vps | Clave privada SSH (solo despliegue) |
 
-Recomendado delante del gateway: Traefik/Caddy con TLS automático y rate
-limiting por IP (TODO(jairo) también a nivel de aplicación).
+**Red y secretos del stack.** `compose.yaml` no arranca si falta
+`POSTGRES_PASSWORD`, `REDIS_PASSWORD` o `GRAFANA_ADMIN_PASSWORD` (no hay
+valores por defecto) y publica Redis, Postgres, Qdrant, Prometheus, Grafana y
+Ollama solo en `127.0.0.1` (Grafana desde fuera: `ssh -L 3000:127.0.0.1:3000
+<vps>`). El gateway también escucha en loopback (`IG_BIND_ADDRESS=127.0.0.1`):
+delante va un proxy inverso con TLS automático y rate limiting por IP
+(TODO(jairo) también a nivel de aplicación). Con Caddy en el host:
+
+```text
+gateway.example.com {
+    reverse_proxy 127.0.0.1:8000
+}
+```
+
+Si el proxy corre en Docker (p. ej. Traefik), conéctalo a la red del compose y
+apunta a `gateway:8000`. `IG_BIND_ADDRESS=0.0.0.0` publica el puerto en todas
+las interfaces: úsalo solo con un firewall de red delante (Docker se salta las
+reglas de UFW del host).
+
+Al actualizar un despliegue existente: añade `REDIS_PASSWORD` al `.env` y, si
+hoy se llega directamente al puerto 8000, pon el proxy (o `IG_BIND_ADDRESS`).
+Postgres y Grafana solo aplican su contraseña al crear el volumen: si los
+volúmenes se crearon con los antiguos valores por defecto, cámbiala dentro del
+servicio (`ALTER USER inferagate PASSWORD '…'`,
+`grafana cli admin reset-admin-password …`) o recrea el volumen.
 
 ## CI/CD
 
 | Workflow | Disparador | Qué hace |
 |---|---|---|
-| [`ci.yml`](.github/workflows/ci.yml) | push/PR | ruff + pytest (79 tests, backends mockeados con respx) |
+| [`ci.yml`](.github/workflows/ci.yml) | push a `master`/PR | ruff + mypy + pytest (backends mockeados con respx) |
 | [`canary.yml`](.github/workflows/canary.yml) | cron 6 h + manual | Evals canarias contra el VPS; issue automático si hay regresión |
-| [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | Build multi-stage → GHCR `ghcr.io/jairosarabia/inferagate` |
+| [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | Reutiliza `ci.yml` y, si pasa, build multi-stage → GHCR `ghcr.io/jaisato/inferagate` |
 | [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras docker / manual | SSH al VPS: `compose pull && up -d` + smoke `/health` |
 | [`load-test.yml`](.github/workflows/load-test.yml) | manual | k6 dockerizado contra staging (`load/k6_chat.js`) con resumen como artefacto |
 

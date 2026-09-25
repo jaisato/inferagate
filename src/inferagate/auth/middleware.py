@@ -82,6 +82,11 @@ class AuthContext:
         self.injection_mode = injection_mode
         self.budget_ratio = budget_ratio  # gasto_mes / presupuesto (0.0 si sin límite)
 
+    @property
+    def cache_scope(self) -> str:
+        """Ámbito de las cachés de respuestas: cada clave solo ve sus entradas."""
+        return f"key:{self.key_id}"
+
 
 class AuthMiddleware:
     """Protege /v1/* con Bearer API key y aplica el presupuesto mensual."""
