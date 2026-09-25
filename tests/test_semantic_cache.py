@@ -49,6 +49,7 @@ class QdrantFalso:
         self.search_error: Exception | None = None
         self.upsert_error: Exception | None = None
         self.search_kwargs: dict | None = None
+        self.payload_indexes: list[dict] = []
         QdrantFalso.instancias.append(self)
 
     def collection_exists(self, name: str) -> bool:
@@ -56,6 +57,9 @@ class QdrantFalso:
 
     def create_collection(self, **kwargs) -> None:
         pass
+
+    def create_payload_index(self, **kwargs) -> None:
+        self.payload_indexes.append(kwargs)
 
     def search(self, **kwargs):
         if self.search_error is not None:
@@ -74,6 +78,13 @@ MODELS_FALSO = types.SimpleNamespace(
     VectorParams=lambda **kw: kw,
     Distance=types.SimpleNamespace(COSINE="cosine"),
     PointStruct=PuntoFalso,
+    KeywordIndexParams=lambda **kw: kw,
+    KeywordIndexType=types.SimpleNamespace(KEYWORD="keyword"),
+    Filter=lambda **kw: kw,
+    FieldCondition=lambda **kw: kw,
+    MatchValue=lambda **kw: kw,
+    IsNullCondition=lambda **kw: kw,
+    PayloadField=lambda **kw: kw,
 )
 
 

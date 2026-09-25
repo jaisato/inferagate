@@ -70,6 +70,13 @@ Otras decisiones de implementación:
   cual); solo 5xx/timeout disparan reintentos y salto al siguiente backend.
 - **Política de cacheo conservadora**: solo no-stream, `temperature <= 0.2` y
   `n == 1`. La clave canónica normaliza whitespace y orden de parámetros.
+- **Cachés aisladas por API key**: la clave exacta incluye el ámbito de la API
+  key y cada entrada semántica lo guarda (filtro e índice de tenant en Qdrant),
+  así que una clave nunca recibe respuestas generadas para otra ni puede sondear
+  qué preguntó otra. `/v1/*` no tiene modo sin autenticación, así que no hay
+  caché compartida; a cambio, dos claves con el mismo prompt no comparten
+  aciertos. Las entradas previas a este aislamiento no se sirven nunca: Redis
+  las expira por TTL y la colección de Qdrant puede borrarse para liberar sitio.
 - **Privacidad por defecto**: los logs JSON nunca incluyen contenido de
   prompts (flag `IG_LOG_PROMPTS` solo para depuración local).
 

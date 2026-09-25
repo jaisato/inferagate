@@ -168,13 +168,18 @@ class Gateway:
     async def _cache_lookup(
         self, alias: str, chain: list[BackendConfig], payload: dict[str, Any], auth: AuthContext
     ) -> Response | None:
-        """Busca en caché exacta y semántica (la clave usa el backend primario)."""
+        """Busca en caché exacta y semántica (la clave usa el backend primario).
+
+        Ambas se consultan en el ámbito de la API key: nunca se sirve a una
+        clave una respuesta cacheada para otra.
+        """
         modelo_primario = chain[0].model
-        entrada = await self.exact_cache.get(build_key(modelo_primario, payload))
+        ambito = auth.cache_scope
+        entrada = await self.exact_cache.get(build_key(modelo_primario, payload, ambito))
         origen = "exact"
         if entrada is None and self.semantic_cache.enabled:
             entrada = await to_thread.run_sync(
-                self.semantic_cache.lookup, modelo_primario, payload
+                self.semantic_cache.lookup, modelo_primario, payload, ambito
             )
             origen = "semantic"
         if entrada is None:
@@ -279,10 +284,11 @@ class Gateway:
                     "tokens_out": tokens_out,
                     "cost_eur": coste,
                 }
-                await self.exact_cache.set(build_key(chain[0].model, payload), entrada)
+                ambito = auth.cache_scope
+                await self.exact_cache.set(build_key(chain[0].model, payload, ambito), entrada)
                 if self.semantic_cache.enabled:
                     await to_thread.run_sync(
-                        self.semantic_cache.store, chain[0].model, payload, entrada
+                        self.semantic_cache.store, chain[0].model, payload, entrada, ambito
                     )
 
             return JSONResponse(

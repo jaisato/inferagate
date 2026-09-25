@@ -1,8 +1,10 @@
 """Caché exacta de respuestas de chat en Redis.
 
-Clave: SHA-256 de (modelo_real + messages normalizados + parámetros relevantes).
-La normalización garantiza que el orden de los parámetros y el whitespace
-accesorio no fragmenten la caché.
+Clave: SHA-256 de (ámbito de la API key + modelo_real + messages normalizados +
+parámetros relevantes). La normalización garantiza que el orden de los
+parámetros y el whitespace accesorio no fragmenten la caché; el ámbito la aísla
+por clave, de modo que ninguna recibe respuestas generadas para otra ni puede
+sondear qué pidió otra.
 
 Política de cacheo (configurable): solo peticiones no-stream con
 temperature <= `cache_max_temperature` (por defecto 0.2) y n == 1. Peticiones
@@ -61,9 +63,15 @@ def relevant_params(payload: dict[str, Any]) -> dict[str, Any]:
     return {k: payload[k] for k in sorted(RELEVANT_PARAMS) if payload.get(k) is not None}
 
 
-def build_key(model_real: str, payload: dict[str, Any]) -> str:
-    """Clave canónica sha256 para la petición contra un modelo real concreto."""
+def build_key(model_real: str, payload: dict[str, Any], scope: str | None = None) -> str:
+    """Clave canónica sha256 para la petición contra un modelo real concreto.
+
+    `scope` es el ámbito de la clave llamante (`AuthContext.cache_scope`). None
+    es un ámbito anónimo, distinto del de cualquier clave, para llamadas sin
+    autenticar; el gateway siempre pasa el de la clave porque /v1/* la exige.
+    """
     material = {
+        "scope": scope,
         "model": model_real,
         "messages": normalize_messages(payload.get("messages", [])),
         "params": relevant_params(payload),
