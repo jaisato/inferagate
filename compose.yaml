@@ -3,6 +3,16 @@
 #   perfiles: (por defecto) gateway+redis+postgres+prometheus+grafana
 #             semantic → añade Qdrant (caché semántica)
 #             gpu      → añade Ollama con GPU (backends locales)
+#
+# SEGURIDAD — reglas que este fichero aplica de forma deliberada:
+#   1. Los servicios de datos y administración (redis, postgres, qdrant,
+#      prometheus, grafana, ollama) solo se publican en 127.0.0.1. En 0.0.0.0
+#      cualquiera que alcanzase el host leía o envenenaba la caché y la BD
+#      (Docker publica puertos saltándose el firewall del host, p. ej. UFW).
+#   2. Las credenciales no tienen valor por defecto: ``${VAR:?mensaje}`` aborta
+#      el arranque si faltan (una contraseña por defecto del repo es pública).
+#   3. El gateway escucha en IG_BIND_ADDRESS (127.0.0.1 por defecto); en
+#      producción se expone con un proxy inverso con TLS (ver README).
 # ============================================================================
 name: inferagate
 
@@ -12,10 +22,10 @@ services:
     # La imagen que publica docker.yml; INFERAGATE_IMAGE permite usar otro registro.
     image: ${INFERAGATE_IMAGE:-ghcr.io/jaisato/inferagate}:latest
     ports:
-      - "8000:8000"
+      - "${IG_BIND_ADDRESS:-127.0.0.1}:8000:8000"
     environment:
-      IG_DATABASE_URL: postgresql+psycopg2://inferagate:${POSTGRES_PASSWORD:-inferagate}@postgres:5432/inferagate
-      IG_REDIS_URL: redis://redis:6379/0
+      IG_DATABASE_URL: postgresql+psycopg2://inferagate:${POSTGRES_PASSWORD:?define POSTGRES_PASSWORD en .env}@postgres:5432/inferagate
+      IG_REDIS_URL: redis://:${REDIS_PASSWORD:?define REDIS_PASSWORD en .env}@redis:6379/0
       IG_QDRANT_URL: http://qdrant:6333
       IG_MODELS_CONFIG_PATH: /app/config/models.yaml
       IG_PRICES_CONFIG_PATH: /app/config/prices.yaml
@@ -27,7 +37,7 @@ services:
       - ./config:/app/config:ro
     depends_on:
       redis:
-        condition: service_started
+        condition: service_healthy
       postgres:
         condition: service_healthy
     # host-gateway: permite apuntar backends a servicios del host
@@ -38,20 +48,30 @@ services:
 
   redis:
     image: redis:7-alpine
+    # Sin requirepass, quien alcanzase el puerto leía y envenenaba la caché.
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?define REDIS_PASSWORD en .env}"]
+    environment:
+      # redis-cli (healthcheck, `compose exec`) se autentica con esta variable.
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?define REDIS_PASSWORD en .env}
     ports:
-      - "6381:6379"
+      - "127.0.0.1:6381:6379"
     volumes:
       - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     restart: unless-stopped
 
   postgres:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: inferagate
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-inferagate}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?define POSTGRES_PASSWORD en .env}
       POSTGRES_DB: inferagate
     ports:
-      - "5436:5432"
+      - "127.0.0.1:5436:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -65,7 +85,7 @@ services:
     image: qdrant/qdrant:latest
     profiles: ["semantic"]
     ports:
-      - "6353:6333"
+      - "127.0.0.1:6353:6333"
     volumes:
       - qdrant_data:/qdrant/storage
     restart: unless-stopped
@@ -73,7 +93,7 @@ services:
   prometheus:
     image: prom/prometheus:latest
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus_data:/prometheus
@@ -82,10 +102,10 @@ services:
   grafana:
     image: grafana/grafana:latest
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?define GRAFANA_ADMIN_PASSWORD en .env}
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./dashboards:/var/lib/grafana/dashboards:ro
@@ -98,7 +118,7 @@ services:
     image: ollama/ollama:latest
     profiles: ["gpu"]
     ports:
-      - "11434:11434"
+      - "127.0.0.1:11434:11434"
     volumes:
       - ollama_data:/root/.ollama
     deploy:
