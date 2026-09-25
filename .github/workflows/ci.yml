@@ -1,10 +1,12 @@
-# CI: lint (ruff) + typecheck (mypy) + tests (pytest) en cada push/PR
+# CI: lint (ruff) + typecheck (mypy) + tests (pytest) en cada push a master y
+# en cada PR. docker.yml la reutiliza (workflow_call) antes de publicar imagen.
 name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [master]
   pull_request:
+  workflow_call:
 
 jobs:
   lint-test:

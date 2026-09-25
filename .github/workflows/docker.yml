@@ -1,4 +1,4 @@
-# Build multi-stage y push a GHCR al taggear v*
+# Build multi-stage y push a GHCR al taggear v*, solo si la CI pasa
 name: docker
 
 on:
@@ -7,11 +7,18 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
+  # Mismo lint + typecheck + tests que en cada push: sin CI verde no se publica.
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   build-push:
+    needs: ci
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
 
@@ -26,7 +33,7 @@ jobs:
       - uses: docker/metadata-action@v5
         id: meta
         with:
-          images: ghcr.io/jairosarabia/inferagate
+          images: ghcr.io/${{ github.repository }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}

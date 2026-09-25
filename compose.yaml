@@ -9,7 +9,8 @@ name: inferagate
 services:
   gateway:
     build: .
-    image: ghcr.io/jairosarabia/inferagate:latest
+    # La imagen que publica docker.yml; INFERAGATE_IMAGE permite usar otro registro.
+    image: ${INFERAGATE_IMAGE:-ghcr.io/jaisato/inferagate}:latest
     ports:
       - "8000:8000"
     environment:

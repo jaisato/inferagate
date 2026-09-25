@@ -1,7 +1,7 @@
 # InferaGate — LLM Gateway OpenAI-compatible y plataforma LLMOps
 
-[![CI](https://github.com/jairosarabia/inferagate/actions/workflows/ci.yml/badge.svg)](https://github.com/jairosarabia/inferagate/actions/workflows/ci.yml)
-[![Canary](https://github.com/jairosarabia/inferagate/actions/workflows/canary.yml/badge.svg)](https://github.com/jairosarabia/inferagate/actions/workflows/canary.yml)
+[![CI](https://github.com/jaisato/inferagate/actions/workflows/ci.yml/badge.svg)](https://github.com/jaisato/inferagate/actions/workflows/ci.yml)
+[![Canary](https://github.com/jaisato/inferagate/actions/workflows/canary.yml/badge.svg)](https://github.com/jaisato/inferagate/actions/workflows/canary.yml)
 [![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-green.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](pyproject.toml)
 
@@ -85,7 +85,7 @@ Otras decisiones de implementación:
 
 ```bash
 # 1) Clonar y preparar configuración
-git clone https://github.com/jairosarabia/inferagate && cd inferagate
+git clone https://github.com/jaisato/inferagate && cd inferagate
 cp .env.example .env          # completa POSTGRES_PASSWORD y claves de proveedor
 
 # 2) Levantar el stack (gateway + redis + postgres + prometheus + grafana)
@@ -286,7 +286,7 @@ la priorizan.
 
 ```bash
 # En el VPS (una vez): clonar, copiar .env de producción y levantar
-git clone https://github.com/jairosarabia/inferagate ~/inferagate
+git clone https://github.com/jaisato/inferagate ~/inferagate
 cd ~/inferagate && cp .env.example .env && vim .env
 docker compose up -d
 docker compose exec gateway python scripts/create_key.py --name normarag --budget 20
@@ -313,9 +313,9 @@ limiting por IP (TODO(jairo) también a nivel de aplicación).
 
 | Workflow | Disparador | Qué hace |
 |---|---|---|
-| [`ci.yml`](.github/workflows/ci.yml) | push/PR | ruff + pytest (79 tests, backends mockeados con respx) |
+| [`ci.yml`](.github/workflows/ci.yml) | push a `master`/PR | ruff + mypy + pytest (backends mockeados con respx) |
 | [`canary.yml`](.github/workflows/canary.yml) | cron 6 h + manual | Evals canarias contra el VPS; issue automático si hay regresión |
-| [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | Build multi-stage → GHCR `ghcr.io/jairosarabia/inferagate` |
+| [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | Reutiliza `ci.yml` y, si pasa, build multi-stage → GHCR `ghcr.io/jaisato/inferagate` |
 | [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras docker / manual | SSH al VPS: `compose pull && up -d` + smoke `/health` |
 | [`load-test.yml`](.github/workflows/load-test.yml) | manual | k6 dockerizado contra staging (`load/k6_chat.js`) con resumen como artefacto |
 

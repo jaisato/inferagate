@@ -60,7 +60,7 @@ guard = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/jairosarabia/inferagate"
+Homepage = "https://github.com/jaisato/inferagate"
 
 [tool.setuptools.packages.find]
 where = ["src"]
