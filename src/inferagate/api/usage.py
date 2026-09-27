@@ -53,12 +53,14 @@ _CAMPOS_PROMPT = ("tools", "functions", "tool_choice", "function_call", "respons
 # (≤ 2048) 4, así que el máximo es 2 × 4 = 8 teselas → 85 + 170 × 8 = 1445.
 TOKENS_IMAGEN_LOW = 85
 TOKENS_IMAGEN_HIGH = 85 + 170 * 8
-# Ficheros (`file`): con `file_data` en línea, bytes decodificados / 4 (como
-# si fuera texto: cota holgada para PDFs) con un mínimo; con solo `file_id`
-# no se conoce el tamaño y se usa una constante conservadora configurable
-# (IG_BUDGET_ESTIMATE_FILE_REF_TOKENS).
+# Ficheros (`file`): heurística de cota superior, no una medida. Los bytes de
+# transporte no acotan los tokens (un PDF comprimido o con imágenes extrae
+# mucho más texto del que ocupa), así que todo fichero cuenta al menos
+# IG_BUDGET_ESTIMATE_FILE_REF_TOKENS (8000 por defecto; súbelo si se envían
+# documentos grandes). Con `file_data` en línea cuenta además
+# max(esa cota, bytes decodificados / 4); con solo `file_id` (tamaño
+# desconocido), la cota.
 FICHERO_BYTES_POR_TOKEN = 4
-TOKENS_FICHERO_MIN = 256
 TOKENS_FICHERO_REF = 8000
 # Audio/binarios: cota conservadora de ~200 bytes por token (≈20 tokens/s a
 # 32 kbps; con PCM sobreestima, nunca factura 0).
@@ -82,7 +84,7 @@ def _parte_fichero(parte: dict[str, Any], tokens_ref: int) -> int:
     datos = fichero.get("file_data")
     if isinstance(datos, str) and datos:
         bytes_ = len(_base64_de(datos)) * 3 // 4
-        return max(TOKENS_FICHERO_MIN, -(-bytes_ // FICHERO_BYTES_POR_TOKEN))
+        return max(tokens_ref, -(-bytes_ // FICHERO_BYTES_POR_TOKEN))
     return tokens_ref  # referencia opaca (file_id): tamaño desconocido
 
 

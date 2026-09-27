@@ -70,8 +70,10 @@ class Settings(BaseSettings):
     # Tokens de salida supuestos al estimar el coste de una petición que no
     # fija max_tokens; la reserva usa esa estimación hasta conocer el uso real.
     budget_estimate_max_tokens: int = 1024
-    # Tokens de entrada supuestos por cada fichero referenciado solo por
-    # `file_id` cuando el backend no reporta usage (su tamaño es desconocido).
+    # Cota inferior de tokens de entrada por fichero (`file`) cuando el backend
+    # no reporta usage: lo que cuenta un `file_id` (tamaño desconocido) y el
+    # mínimo de un `file_data` en línea (sus bytes no acotan el texto extraído
+    # de un PDF comprimido). Heurística de cota superior: súbela si hace falta.
     budget_estimate_file_ref_tokens: int = 8000
 
     # --- Telemetría / privacidad ---

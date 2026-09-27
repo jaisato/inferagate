@@ -527,19 +527,17 @@ async def test_sin_completion_tokens_audio_por_eleccion_y_maximo(app, client, cl
 
 
 async def test_sin_prompt_tokens_ficheros_en_linea_y_por_referencia(app, client, clave, monkeypatch):
-    """`file` con `file_data` cuenta bytes decodificados / 4 (con mínimo); con
-    solo `file_id` (tamaño desconocido) una constante configurable."""
+    """Todo `file` cuenta al menos la cota configurable (un PDF comprimido
+    pequeño puede extraer mucho texto); `file_data` grande, bytes / 4."""
     import base64
-
-    from inferagate.api.usage import TOKENS_FICHERO_MIN
 
     monkeypatch.setattr(app.state.gateway.settings, "budget_estimate_file_ref_tokens", 5000)
     pdf = "data:application/pdf;base64," + base64.b64encode(b"%PDF" * 10_000).decode()
-    diminuto = "data:application/pdf;base64," + base64.b64encode(b"%PDF").decode()
+    comprimido = "data:application/pdf;base64," + base64.b64encode(b"%PDF" * 250).decode()
     casos = [
         ({"file_data": pdf, "filename": "a.pdf"}, 40_000 // 4, 40_000 // 4 + 60),
-        ({"file_data": diminuto, "filename": "b.pdf"}, TOKENS_FICHERO_MIN,
-         TOKENS_FICHERO_MIN + 60),
+        # 1 KB de transporte: sin la cota se estimaba en ~250 tokens.
+        ({"file_data": comprimido, "filename": "b.pdf"}, 5000, 5000 + 60),
         ({"file_id": "file-abc123"}, 5000, 5000 + 60),
     ]
     nulo = chat_response()
