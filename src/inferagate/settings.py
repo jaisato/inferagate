@@ -68,26 +68,29 @@ class Settings(BaseSettings):
     injection_block_threshold: float = 0.7  # score >= umbral dispara la acción
 
     # --- Presupuestos ---
+    # Las cotas de estimación (tokens) deben ser ≥ 1 y la razón ASCII > 0: un
+    # 0 o un negativo reservaría 0 (o menos) y la petición saltaría el
+    # presupuesto. Se valida al arrancar.
     budget_warning_ratio: float = 0.8  # corte suave: cabecera de aviso
     default_monthly_budget_eur: float = 10.0
     # Tokens de salida supuestos al estimar el coste de una petición que no
     # fija max_tokens; la reserva usa esa estimación hasta conocer el uso real.
-    budget_estimate_max_tokens: int = 1024
+    budget_estimate_max_tokens: int = Field(default=1024, ge=1)
     # Cota inferior de tokens de entrada por fichero (`file`) cuando el backend
     # no reporta usage: lo que cuenta un `file_id` (tamaño desconocido) y el
     # mínimo de un `file_data` en línea (sus bytes no acotan el texto extraído
     # de un PDF comprimido). Heurística de cota superior: súbela si hace falta.
-    budget_estimate_file_ref_tokens: int = 8000
+    budget_estimate_file_ref_tokens: int = Field(default=8000, ge=1)
     # Cota inferior de tokens por audio en base64 (`input_audio`, audio de
     # salida o del historial) sin usage del backend: sus bytes no acotan la
     # duración (bitrate desconocido). Heurística de cota superior: súbela si
     # se envían audios largos.
-    budget_estimate_audio_tokens: int = 8000
+    budget_estimate_audio_tokens: int = Field(default=8000, ge=1)
     # Tokens por imagen (detail high/auto) sin usage del backend cuando no se
     # pueden leer sus dimensiones (URL, file_id, formato desconocido). Por
     # defecto, el máximo demostrado de la regla de teselas (8 teselas = 1445):
     # ninguna proporción cuesta más. Súbelo si tu proveedor factura distinto.
-    budget_estimate_image_tokens: int = MAX_TOKENS_IMAGEN_HIGH
+    budget_estimate_image_tokens: int = Field(default=MAX_TOKENS_IMAGEN_HIGH, ge=1)
     # Caracteres ASCII por token de la heurística que estima tokens sin usage
     # del backend. Solo se usa si tiktoken no está instalado o no conoce el
     # modelo; sobreestima a propósito: 1.0 = un token por byte (cota segura

@@ -242,3 +242,46 @@ def test_heuristic_ratio_setting_must_be_positive():
     assert Settings(budget_heuristic_ascii_chars_per_token=4).budget_heuristic_ascii_chars_per_token == 4
     with pytest.raises(ValidationError):
         Settings(budget_heuristic_ascii_chars_per_token=0)
+
+
+@pytest.mark.parametrize(
+    "campo",
+    [
+        "budget_estimate_max_tokens",
+        "budget_estimate_file_ref_tokens",
+        "budget_estimate_audio_tokens",
+        "budget_estimate_image_tokens",
+        "budget_heuristic_ascii_chars_per_token",
+    ],
+)
+def test_cotas_de_estimacion_rechazan_cero_y_negativos(campo):
+    """Una cota 0 o negativa reservaría 0 (o menos) y saltaría el presupuesto."""
+    from pydantic import ValidationError
+
+    from inferagate.settings import Settings
+
+    assert getattr(Settings(), campo) > 0  # los valores por defecto cargan
+    for malo in (0, -1):
+        with pytest.raises(ValidationError):
+            Settings(**{campo: malo})
+    assert getattr(Settings(**{campo: 1}), campo) == 1
+
+
+@pytest.mark.parametrize(
+    "variable",
+    [
+        "IG_BUDGET_ESTIMATE_MAX_TOKENS",
+        "IG_BUDGET_ESTIMATE_FILE_REF_TOKENS",
+        "IG_BUDGET_ESTIMATE_AUDIO_TOKENS",
+        "IG_BUDGET_ESTIMATE_IMAGE_TOKENS",
+        "IG_BUDGET_HEURISTIC_ASCII_CHARS_PER_TOKEN",
+    ],
+)
+def test_cotas_desde_entorno_rechazan_cero(monkeypatch, variable):
+    from pydantic import ValidationError
+
+    from inferagate.settings import Settings
+
+    monkeypatch.setenv(variable, "0")
+    with pytest.raises(ValidationError):
+        Settings()
