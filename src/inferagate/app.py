@@ -23,7 +23,7 @@ from inferagate.auth.middleware import AuthMiddleware
 from inferagate.cache.exact import ExactCache
 from inferagate.cache.semantic import SemanticCache
 from inferagate.config import load_models_config, load_prices_config
-from inferagate.db import init_db, make_engine, make_session_factory
+from inferagate.db import ensure_schema, make_engine, make_session_factory
 from inferagate.routing.breaker import BreakerRegistry
 from inferagate.routing.router import Router
 from inferagate.settings import Settings
@@ -55,7 +55,7 @@ def create_app(
     setup_logging(settings.debug)
 
     engine = make_engine(settings.database_url)
-    init_db(engine)
+    ensure_schema(engine, auto_create=settings.db_auto_create)  # Alembic manda; ver db.py
     session_factory = make_session_factory(engine)
 
     models_cfg = load_models_config(settings.models_config_path)

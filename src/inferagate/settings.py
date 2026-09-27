@@ -23,6 +23,10 @@ class Settings(BaseSettings):
     # --- Persistencia ---
     database_url: str = "sqlite:///./inferagate.db"
     redis_url: str = "redis://localhost:6381/0"
+    # Solo dev/tests: crea las tablas con create_all al arrancar. En cualquier
+    # otro entorno el esquema lo gestiona Alembic (`alembic upgrade head`) y
+    # el gateway se niega a arrancar si faltan las tablas.
+    db_auto_create: bool = False
 
     # --- Configuración declarativa ---
     models_config_path: str = "config/models.yaml"

@@ -26,8 +26,8 @@ necesita delante de sus modelos:
 - **Observabilidad completa**: métricas Prometheus (p95, TTFT, tokens, coste €,
   hit-rate, estado de breakers) + dashboard Grafana versionado + logs JSON sin
   contenido de prompts (privacy by default).
-- **Evals canarias** programadas (cron 6 h) que detectan regresiones al cambiar
-  un backend antes de que las vea producción.
+- **Evals canarias** (workflow manual, programables por cron) que detectan
+  regresiones al cambiar un backend antes de que las vea producción.
 
 Es el proyecto que **une el portfolio**: NormaRAG, AdapterForge, AgentMesh y
 DocuStruct consumen sus LLMs a través de esta pasarela.
@@ -128,6 +128,7 @@ docker compose exec gateway python scripts/create_key.py --name demo --budget 10
 
 # 4) (alternativa dev sin Docker)
 pip install -e ".[dev]"        # runtime de referencia: Python 3.12
+alembic upgrade head           # crea/actualiza el esquema (IG_DATABASE_URL de .env)
 uvicorn --factory inferagate.app:create_app --reload
 
 # 5) Verificar
@@ -249,10 +250,24 @@ pydantic-settings. La lista completa y comentada está en
 
 ## Migraciones de base de datos (Alembic)
 
-El esquema se versiona con [Alembic](https://alembic.sqlalchemy.org/): las
-revisiones viven en [`alembic/versions/`](alembic/versions) y la URL de
-conexión se resuelve desde `IG_DATABASE_URL` (entorno o `.env`), igual que en
-el gateway. `init_db()` (`create_all`) queda solo para dev y tests.
+El esquema se versiona con [Alembic](https://alembic.sqlalchemy.org/) y es
+**la única fuente del esquema**: las revisiones viven en
+[`alembic/versions/`](alembic/versions) y la URL de conexión se resuelve desde
+`IG_DATABASE_URL` (entorno o `.env`), igual que en el gateway. El gateway no
+crea tablas al arrancar: si faltan, falla en el arranque con un mensaje que
+remite a `alembic upgrade head` (antes `create_all` las creaba sin
+`alembic_version`, y la primera migración real fallaba con "table already
+exists"). `IG_DB_AUTO_CREATE=true` recupera el `create_all` solo para
+desarrollo local; los tests lo usan.
+
+- **Docker**: el entrypoint de la imagen ejecuta `alembic upgrade head` antes
+  de arrancar uvicorn (`IG_RUN_MIGRATIONS=false` lo desactiva si migra otro
+  job o hay varias réplicas).
+- **Sin Docker**: `alembic upgrade head` (o `make migrate`) antes del primer
+  arranque y tras cada actualización.
+- **BD creada con versiones anteriores** (tablas sin `alembic_version`): el
+  gateway arranca avisando; ejecuta `alembic stamp head` una vez para que las
+  próximas migraciones apliquen.
 
 ```bash
 # Aplicar las migraciones pendientes (equivale a make migrate)
@@ -283,9 +298,14 @@ python -m inferagate.evals.canary_runner \
 
 El runner genera un **informe markdown** y devuelve exit code ≠ 0 si la tasa de
 aciertos cae del umbral. El workflow [`canary.yml`](.github/workflows/canary.yml)
-lo ejecuta **cada 6 horas contra el VPS**; si falla, abre un issue automático
-con el informe (peter-evans/create-issue-from-file). Así, degradar un alias
-(p. ej. cambiar el backend de `quality`) se detecta antes que en producción.
+lo ejecuta contra el gateway desplegado **bajo demanda** (`workflow_dispatch`);
+si falla, abre un issue automático con el informe
+(peter-evans/create-issue-from-file). El `schedule` (cron 6 h) está desactivado
+hasta que el repositorio tenga los secrets `INFERAGATE_URL` /
+`INFERAGATE_API_KEY` y un gateway público detrás de un proxy: el badge del
+workflow seguirá en rojo por el último run programado hasta el próximo
+lanzamiento manual. Así, degradar un alias (p. ej. cambiar el backend de
+`quality`) se detecta antes que en producción.
 
 ## Observabilidad (Prometheus/Grafana)
 
@@ -366,7 +386,7 @@ servicio (`ALTER USER inferagate PASSWORD '…'`,
 | Workflow | Disparador | Qué hace |
 |---|---|---|
 | [`ci.yml`](.github/workflows/ci.yml) | push a `master`/PR | ruff + mypy + pytest (backends mockeados con respx) |
-| [`canary.yml`](.github/workflows/canary.yml) | cron 6 h + manual | Evals canarias contra el VPS; issue automático si hay regresión |
+| [`canary.yml`](.github/workflows/canary.yml) | manual (cron 6 h desactivado hasta tener secrets) | Evals canarias contra el VPS; issue automático si hay regresión |
 | [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | Reutiliza `ci.yml` y, si pasa, build multi-stage → GHCR `ghcr.io/jaisato/inferagate` |
 | [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras docker / manual | SSH al VPS: `compose pull && up -d` + smoke `/health` |
 | [`load-test.yml`](.github/workflows/load-test.yml) | manual | k6 dockerizado contra staging (`load/k6_chat.js`) con resumen como artefacto |
