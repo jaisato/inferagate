@@ -763,3 +763,66 @@ async def test_audio_base64_nunca_por_debajo_de_la_cota(app, client, clave, monk
     with app.state.session_factory() as session:
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
     assert fila.tokens_out == 3000
+
+
+async def test_usage_anidado_no_finito_se_anula(app, client, clave):
+    """`prompt_tokens_details.cached_tokens: 1e400` también rompía el JSON de la
+    respuesta: se anula a cualquier nivel dentro de `usage`."""
+    cuerpo = (
+        '{"id":"x","object":"chat.completion","created":1,"model":"model-a",'
+        '"choices":[{"index":0,"message":{"role":"assistant","content":"Hola"},'
+        '"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":2,'
+        '"prompt_tokens_details":{"cached_tokens":1e400},'
+        '"completion_tokens_details":{"reasoning_tokens":-1e400,"x":[1e400, 3]}}}'
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(
+                200, content=cuerpo.encode(), headers={"content-type": "application/json"}
+            )
+        )
+        peticion = _peticion(messages=[{"role": "user", "content": "Anidado"}])
+        r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
+    assert r.status_code == 200
+    uso = json.loads(r.text, parse_constant=lambda c: pytest.fail(f"constante {c}"))["usage"]
+    assert uso["prompt_tokens_details"]["cached_tokens"] is None
+    assert uso["completion_tokens_details"] == {"reasoning_tokens": None, "x": [None, 3]}
+    assert uso["prompt_tokens"] == 7
+
+
+async def test_reserva_de_salida_con_audio_cubre_la_cota_de_audio(app, client, clave):
+    """Con salida de audio pedida, la reserva por elección no baja de la cota de
+    audio (el suelo con que se liquida), así reserva ≥ liquidación."""
+    gw = app.state.gateway
+    cota = gw.settings.budget_estimate_audio_tokens
+    base = {"max_tokens": 100, "n": 2}
+    assert gw._reserved_output_tokens(base) == 200
+    assert gw._reserved_output_tokens({**base, "modalities": ["text", "audio"]}) == 2 * cota
+    assert gw._reserved_output_tokens(
+        {**base, "audio": {"voice": "alloy", "format": "mp3"}}
+    ) == 2 * cota
+    assert gw._reserved_output_tokens({**base, "modalities": ["text"]}) == 200
+    # Y la liquidación sin usage de un audio corto coincide con lo reservado.
+    import base64
+
+    corto = base64.b64encode(b"\x00" * 2_000).decode()
+    cuerpo = chat_response()
+    cuerpo["choices"][0]["message"] = {
+        "role": "assistant", "content": None, "audio": {"id": "a", "data": corto},
+    }
+    cuerpo["usage"] = {"prompt_tokens": 10, "completion_tokens": None}
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=cuerpo)
+        )
+        peticion = _peticion(
+            messages=[{"role": "user", "content": "Habla"}],
+            max_tokens=100,
+            modalities=["text", "audio"],
+            audio={"voice": "alloy", "format": "mp3"},
+        )
+        r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
+    assert r.status_code == 200
+    with app.state.session_factory() as session:
+        fila = session.query(Usage).order_by(Usage.id.desc()).first()
+    assert fila.tokens_out == cota

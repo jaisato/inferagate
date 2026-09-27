@@ -42,19 +42,28 @@ def reported_tokens(uso: Any, campo: str) -> int | None:
 
 
 
+def _anular_no_finitos(valor: Any) -> Any:
+    """Copia de ``valor`` con los float no finitos anulados, a cualquier nivel."""
+    if isinstance(valor, float) and not math.isfinite(valor):
+        return None
+    if isinstance(valor, dict):
+        return {clave: _anular_no_finitos(v) for clave, v in valor.items()}
+    if isinstance(valor, list):
+        return [_anular_no_finitos(v) for v in valor]
+    return valor
+
+
 def sanitize_usage(data: Any) -> Any:
-    """Anula (``None``) los números no finitos de ``usage`` en una respuesta.
+    """Anula (``None``) los números no finitos de ``usage`` en una respuesta,
+    también en sus detalles anidados (``prompt_tokens_details``...).
 
     ``1e400`` llega como ``inf`` al parsear; reenviarlo tal cual hace fallar
     la serialización JSON estricta de la respuesta (500 tras consumir el
     backend) y ensuciaría la caché. Sin valor, el cliente ve «no reportado»
     y la facturación estima, igual que :func:`reported_tokens`.
     """
-    uso = data.get("usage") if isinstance(data, dict) else None
-    if isinstance(uso, dict):
-        for campo, valor in uso.items():
-            if isinstance(valor, float) and not math.isfinite(valor):
-                uso[campo] = None
+    if isinstance(data, dict) and isinstance(data.get("usage"), dict | list):
+        data["usage"] = _anular_no_finitos(data["usage"])
     return data
 
 

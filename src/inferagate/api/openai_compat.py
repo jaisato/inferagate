@@ -101,6 +101,14 @@ def _budget_error(auth: AuthContext, exc: BudgetExceeded) -> JSONResponse:
     )
 
 
+def _pide_audio(payload: dict[str, Any]) -> bool:
+    """True si la petición pide salida de audio (modalities o parámetro audio)."""
+    modalidades = payload.get("modalities")
+    return (isinstance(modalidades, list) and "audio" in modalidades) or bool(
+        payload.get("audio")
+    )
+
+
 def _entero(valor: Any, defecto: int) -> int:
     """Entero positivo del payload o el valor por defecto (nunca lanza)."""
     try:
@@ -283,11 +291,18 @@ class Gateway:
         ``completion_tokens``: el razonamiento oculto de los modelos de
         razonamiento no aparece en la respuesta y no se puede reconstruir, así
         que en ese caso se mantiene la reserva en vez de liberarla.
+
+        Si se pide salida de audio (``modalities`` con ``"audio"`` o parámetro
+        ``audio``), cada elección reserva al menos IG_BUDGET_ESTIMATE_AUDIO_TOKENS:
+        es el suelo con que se liquida el audio generado sin usage, y la
+        reserva no debe quedar por debajo de lo que luego se liquida.
         """
         limite = payload.get("max_completion_tokens")
         if limite is None:
             limite = payload.get("max_tokens")
         tokens_out = _entero(limite, self.settings.budget_estimate_max_tokens)
+        if _pide_audio(payload):
+            tokens_out = max(tokens_out, self.settings.budget_estimate_audio_tokens)
         return tokens_out * _entero(payload.get("n"), 1)
 
     def _estimate_embed(self, chain: list[BackendConfig], entrada: Any) -> float:
