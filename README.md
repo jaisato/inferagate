@@ -73,8 +73,13 @@ Otras decisiones de implementación:
   su `try/finally` sin veredicto (excepción no prevista, stream nunca
   iterado) se registra como fallo; el backend nunca queda bloqueado hasta el
   reinicio.
-- **Los 4xx no hacen fallback** (son errores del cliente y se reenvían tal
-  cual); solo 5xx/timeout disparan reintentos y salto al siguiente backend.
+- **Los 4xx del cliente no hacen fallback** (400/401/404… se reenvían tal
+  cual). Disparan reintentos y salto al siguiente backend los 5xx, los
+  timeouts y también **429 y 408**, que describen el estado del backend: un
+  `Retry-After` corto (≤ `IG_RETRY_AFTER_MAX_SECONDS`) se respeta antes de
+  reintentar; uno largo provoca fallback inmediato. Si todos los backends
+  responden 429, el gateway devuelve `429 upstream_rate_limited` con el menor
+  `Retry-After` recibido.
 - **Política de cacheo conservadora**: solo no-stream, `temperature <= 0.2` y
   `n == 1`. La clave canónica normaliza whitespace y orden de parámetros.
 - **Cachés aisladas por API key**: la clave exacta incluye el ámbito de la API
@@ -189,7 +194,7 @@ Cabeceras útiles de la respuesta: `X-InferaGate-Backend` (backend elegido),
 
 Cada alias publica un "modelo" en `/v1/models` y define una **cadena
 priorizada** de backends OpenAI-compatible. El gateway prueba el primero y, si
-falla (5xx/timeout tras reintentos), pasa al siguiente:
+falla (5xx/429/408/timeout tras reintentos), pasa al siguiente:
 
 ```yaml
 aliases:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
 from typing import Any
@@ -48,10 +49,33 @@ logger = logging.getLogger("inferagate.api")
 router = APIRouter()
 
 
-def _error(status: int, mensaje: str, tipo: str, codigo: str) -> JSONResponse:
+def _error(
+    status: int, mensaje: str, tipo: str, codigo: str, headers: dict[str, str] | None = None
+) -> JSONResponse:
     return JSONResponse(
-        {"error": {"message": mensaje, "type": tipo, "code": codigo}}, status_code=status
+        {"error": {"message": mensaje, "type": tipo, "code": codigo}},
+        status_code=status,
+        headers=headers,
     )
+
+
+def _all_backends_failed(fallos: list[Exception], detalle: str) -> JSONResponse:
+    """502 genérico; si TODOS los backends respondieron 429, se reenvía un 429
+    con el menor Retry-After que pidieron (el cliente sabe cuándo insistir)."""
+    if fallos and all(
+        isinstance(f, BackendHTTPError) and f.status_code == 429 for f in fallos
+    ):
+        esperas = [f.retry_after for f in fallos if isinstance(f, BackendHTTPError)
+                   and f.retry_after is not None]
+        cabeceras = {"Retry-After": str(math.ceil(min(esperas)))} if esperas else None
+        return _error(
+            429,
+            "Todos los backends del alias están limitando peticiones (429).",
+            "upstream_error",
+            "upstream_rate_limited",
+            cabeceras,
+        )
+    return _error(502, detalle, "upstream_error", "all_backends_failed")
 
 
 def _budget_error(auth: AuthContext, exc: BudgetExceeded) -> JSONResponse:
@@ -143,7 +167,10 @@ class Gateway:
         self.budget = budget if budget is not None else BudgetLedger(session_factory)
         self.usage = UsageRecorder(session_factory, self.budget)
         self.executor = BackendExecutor(
-            breakers, settings.retry_max_attempts, settings.retry_backoff_base
+            breakers,
+            settings.retry_max_attempts,
+            settings.retry_backoff_base,
+            settings.retry_after_max_seconds,
         )
         self.stream_relay = StreamRelay(self.executor, self.usage, pricebook, estimate_tokens)
 
@@ -302,6 +329,7 @@ class Gateway:
         reserva: Reservation,
     ) -> Response:
         intentado = False
+        fallos: list[Exception] = []
         for backend in chain:
             permiso = self.executor.permit(backend)
             if permiso is None:
@@ -315,6 +343,7 @@ class Gateway:
                 )
                 self.executor.success(backend, permiso)
             except (httpx.TransportError, BackendHTTPError) as exc:
+                fallos.append(exc)
                 self.executor.failure(backend, permiso)
                 self.usage.count_error(alias, backend.name)
                 logger.warning(
@@ -328,7 +357,7 @@ class Gateway:
                 self.executor.abandon(backend, permiso)
             latencia = time.perf_counter() - t0
 
-            if resp.status_code >= 400:  # 4xx: error del cliente, passthrough sin fallback
+            if resp.status_code >= 400:  # 4xx (salvo 408/429): del cliente, sin fallback
                 try:
                     cuerpo = resp.json()
                 except json.JSONDecodeError:
@@ -394,11 +423,8 @@ class Gateway:
                 "upstream_error",
                 "no_backend_available",
             )
-        return _error(
-            502,
-            "Todos los backends del alias fallaron tras reintentos y fallback.",
-            "upstream_error",
-            "all_backends_failed",
+        return _all_backends_failed(
+            fallos, "Todos los backends del alias fallaron tras reintentos y fallback."
         )
 
     # -------------------------------------------------------------- streaming
@@ -442,6 +468,7 @@ class Gateway:
         """Abre el stream con fallback temprano; el SSE devuelto posee la reserva."""
         t0 = time.perf_counter()
         intentado = False
+        fallos: list[Exception] = []
         for backend in chain:
             permiso = self.executor.permit(backend)
             if permiso is None:
@@ -458,6 +485,7 @@ class Gateway:
                 self.executor.success(backend, permiso)  # 4xx no es un fallo del backend
                 return JSONResponse(cuerpo, status_code=exc.status_code)
             except (httpx.TransportError, BackendHTTPError) as exc:
+                fallos.append(exc)
                 self.executor.failure(backend, permiso)
                 self.usage.count_error(alias, backend.name)
                 logger.warning(
@@ -498,11 +526,8 @@ class Gateway:
                 "upstream_error",
                 "no_backend_available",
             )
-        return _error(
-            502,
-            "Todos los backends del alias fallaron antes del primer chunk.",
-            "upstream_error",
-            "all_backends_failed",
+        return _all_backends_failed(
+            fallos, "Todos los backends del alias fallaron antes del primer chunk."
         )
 
     # ------------------------------------------------------------- embeddings
@@ -551,6 +576,7 @@ class Gateway:
         reserva: Reservation,
     ) -> Response:
         intentado = False
+        fallos: list[Exception] = []
         for backend in chain:
             permiso = self.executor.permit(backend)
             if permiso is None:
@@ -563,6 +589,7 @@ class Gateway:
                 )
                 self.executor.success(backend, permiso)
             except (httpx.TransportError, BackendHTTPError) as exc:
+                fallos.append(exc)
                 self.executor.failure(backend, permiso)
                 self.usage.count_error(alias, backend.name)
                 logger.warning(
@@ -614,11 +641,8 @@ class Gateway:
                 "upstream_error",
                 "no_backend_available",
             )
-        return _error(
-            502,
-            "Todos los backends del alias fallaron tras reintentos y fallback.",
-            "upstream_error",
-            "all_backends_failed",
+        return _all_backends_failed(
+            fallos, "Todos los backends del alias fallaron tras reintentos y fallback."
         )
 
 

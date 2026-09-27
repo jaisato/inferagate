@@ -31,6 +31,9 @@ class Settings(BaseSettings):
     # --- Reintentos y fallback ---
     retry_max_attempts: int = 2  # reintentos por backend (además del intento inicial)
     retry_backoff_base: float = 0.25  # segundos; backoff exponencial: base * 2**n
+    # 429/408 con Retry-After: se espera si es <= este máximo (segundos); si el
+    # backend pide más, se salta al siguiente de la cadena sin esperar.
+    retry_after_max_seconds: float = 2.0
 
     # --- Circuit breaker ---
     breaker_failure_threshold: int = 5  # fallos consecutivos para abrir
