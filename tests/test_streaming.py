@@ -241,3 +241,38 @@ async def test_streaming_sin_prompt_tokens_cuenta_enmarcado_por_mensaje(app, cli
     with app.state.session_factory() as session:
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
     assert fila.tokens_in >= n * TOKENS_POR_MENSAJE + TOKENS_CEBADO_RESPUESTA
+
+
+async def test_streaming_sin_usage_cuenta_razonamiento(app, client, clave):
+    """El razonamiento llega en `delta.reasoning_content`/`reasoning`/`reasoning_details`."""
+    trozo = "Primero analizo la pregunta y descarto opciones. " * 10
+    variantes = [
+        [{"reasoning_content": trozo}, {"reasoning_content": trozo}],
+        [{"reasoning": trozo}, {"reasoning": trozo}],
+        [
+            {"reasoning_details": [{"type": "reasoning.text", "text": trozo}]},
+            {"reasoning_details": [{"type": "reasoning.text", "text": trozo}]},
+        ],
+    ]
+    for deltas in variantes:
+        cuerpo = (
+            b"".join(_chunk(d) for d in deltas)
+            + _chunk({"content": "Sí."})
+            + _chunk({}, usage={"prompt_tokens": 5, "completion_tokens": None})
+            + b"data: [DONE]\n\n"
+        )
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("http://backend-a.test/v1/chat/completions").mock(
+                return_value=Response(
+                    200, content=cuerpo, headers={"content-type": "text/event-stream"}
+                )
+            )
+            r = await client.post(
+                "/v1/chat/completions",
+                json=_peticion(),
+                headers={"Authorization": f"Bearer {clave}"},
+            )
+        assert r.status_code == 200
+        with app.state.session_factory() as session:
+            fila = session.query(Usage).order_by(Usage.id.desc()).first()
+        assert fila.tokens_out >= (2 * len(trozo)) // 8, deltas[0].keys()

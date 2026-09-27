@@ -396,3 +396,28 @@ async def test_sin_prompt_tokens_cuenta_enmarcado_por_mensaje(app, client, clave
     assert gw._estimate_chat(chain, {"max_tokens": 0}, mensajes) >= max(
         gw.pricebook.cost_eur(b.model, minimo, 0) for b in chain
     )
+
+
+async def test_sin_completion_tokens_cuenta_razonamiento(app, client, clave):
+    """El razonamiento (`reasoning_content`, `reasoning`, `reasoning_details`)
+    es salida generada: sin contarlo la respuesta se facturaba como ~1 token."""
+    razonamiento = "Primero analizo la pregunta y descarto opciones. " * 20
+    variantes = [
+        {"reasoning_content": razonamiento},
+        {"reasoning": razonamiento},
+        {"reasoning_details": [{"type": "reasoning.text", "text": razonamiento}]},
+    ]
+    for i, extra in enumerate(variantes):
+        cuerpo = chat_response(content="Sí.")
+        cuerpo["choices"][0]["message"].update(extra)
+        cuerpo["usage"] = {"prompt_tokens": 10, "completion_tokens": None}
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("http://backend-a.test/v1/chat/completions").mock(
+                return_value=Response(200, json=cuerpo)
+            )
+            peticion = _peticion(messages=[{"role": "user", "content": f"Piensa {i}"}])
+            r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
+        assert r.status_code == 200
+        with app.state.session_factory() as session:
+            fila = session.query(Usage).order_by(Usage.id.desc()).first()
+        assert fila.tokens_out >= len(razonamiento) // 8, extra.keys()

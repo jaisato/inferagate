@@ -110,11 +110,39 @@ def _llamadas_texto(fuente: dict[str, Any]) -> list[str]:
     return partes
 
 
-def completion_text(mensaje: Any) -> str:
-    """Texto generado de un ``message`` (o ``delta``): contenido, refusal y tool calls.
+def _razonamiento_texto(fuente: dict[str, Any]) -> list[str]:
+    """Razonamiento generado: ``reasoning_content``/``reasoning`` (texto) o, si
+    no vienen, ``reasoning_details`` (lista de bloques; mismo razonamiento en
+    otro formato, así que no se suma dos veces)."""
+    partes = [
+        texto
+        for texto in (fuente.get("reasoning_content"), fuente.get("reasoning"))
+        if isinstance(texto, str) and texto
+    ]
+    if partes:
+        return partes
+    detalles = fuente.get("reasoning_details")
+    for bloque in detalles if isinstance(detalles, list) else []:
+        if not isinstance(bloque, dict):
+            continue
+        textos = [
+            bloque[campo]
+            for campo in ("text", "summary")
+            if isinstance(bloque.get(campo), str) and bloque[campo]
+        ]
+        # Bloque sin texto legible (p. ej. cifrado): se cuenta serializado,
+        # mejor sobreestimar que dejar ese razonamiento sin facturar.
+        partes.extend(textos or [_texto(bloque)])
+    return partes
 
-    Una respuesta solo de tool calls trae ``content: null``; sin contar el
-    nombre y los argumentos generados se facturaban 0 tokens de salida.
+
+def completion_text(mensaje: Any) -> str:
+    """Texto generado de un ``message`` (o ``delta``): contenido, refusal,
+    razonamiento y tool calls.
+
+    Una respuesta solo de tool calls, de negativa o con razonamiento trae el
+    texto fuera de ``content``; sin contarlo se facturaban 0 tokens de salida
+    (o solo la respuesta final, sin el razonamiento).
     """
     if not isinstance(mensaje, dict):
         return ""
@@ -123,7 +151,7 @@ def completion_text(mensaje: Any) -> str:
         texto for texto in (mensaje.get("content"), mensaje.get("refusal"))
         if isinstance(texto, str)
     ]
-    return "".join(partes + _llamadas_texto(mensaje))
+    return "".join(partes + _razonamiento_texto(mensaje) + _llamadas_texto(mensaje))
 
 
 class UsageRecorder:
