@@ -110,3 +110,25 @@ async def test_streaming_fallback_si_primer_backend_cae(app, client, clave):
     assert r.status_code == 200
     assert r.headers["x-inferagate-backend"] == "backend-b"
     assert _datos_sse(r.text)[-1] == "[DONE]"
+
+
+async def test_streaming_con_usage_nulo_estima_en_vez_de_romper(app, client, clave):
+    """`"usage": {"prompt_tokens": null}` hacía un int(None) en el `finally`."""
+    chunks = SSE_CHUNKS.replace(
+        b'"usage":{"prompt_tokens":7,"completion_tokens":2,"total_tokens":9}',
+        b'"usage":{"prompt_tokens":null,"completion_tokens":null}',
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, content=chunks, headers={"content-type": "text/event-stream"})
+        )
+        r = await client.post(
+            "/v1/chat/completions",
+            json=_peticion(),
+            headers={"Authorization": f"Bearer {clave}"},
+        )
+    assert r.status_code == 200
+    with app.state.session_factory() as session:
+        fila = session.query(Usage).order_by(Usage.id.desc()).first()
+    assert fila is not None
+    assert fila.tokens_in > 0 and fila.tokens_out > 0

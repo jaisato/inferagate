@@ -184,3 +184,46 @@ async def test_embeddings_passthrough(app, client, clave):
     assert r.status_code == 200
     assert json.loads(ruta.calls.last.request.content)["model"] == "model-emb"
     assert r.json()["data"][0]["embedding"] == [0.1, 0.2]
+
+
+async def test_sin_usage_reportado_se_estima_y_se_factura(app, client, clave):
+    """Sin `usage` el chat no streaming facturaba 0 € (fuera del presupuesto);
+    con `usage` a null reventaba con un 500 tras consumir el backend."""
+    sin_usage = chat_response(content="Una respuesta con bastantes palabras de salida.")
+    del sin_usage["usage"]
+    nulo = chat_response()
+    nulo["usage"] = {"prompt_tokens": None, "completion_tokens": None}
+    for i, cuerpo in enumerate((sin_usage, nulo)):
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("http://backend-a.test/v1/chat/completions").mock(
+                return_value=Response(200, json=cuerpo)
+            )
+            peticion = _peticion(messages=[{"role": "user", "content": f"Pregunta {i}"}])
+            r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
+        assert r.status_code == 200
+        with app.state.session_factory() as session:
+            fila = session.query(Usage).order_by(Usage.id.desc()).first()
+        assert fila.tokens_in > 0
+        assert fila.tokens_out > 0
+        assert fila.cost_eur > 0
+
+
+async def test_embeddings_sin_usage_se_estima(app, client, clave):
+    respuesta = {
+        "object": "list",
+        "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+        "model": "model-emb",
+    }
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-emb.test/v1/embeddings").mock(
+            return_value=Response(200, json=respuesta)
+        )
+        r = await client.post(
+            "/v1/embeddings",
+            json={"model": "embed", "input": "hola mundo, un texto que ocupa varios tokens"},
+            headers=_headers(clave),
+        )
+    assert r.status_code == 200
+    with app.state.session_factory() as session:
+        fila = session.query(Usage).order_by(Usage.id.desc()).first()
+    assert fila.tokens_in > 0

@@ -19,7 +19,7 @@ import httpx
 from sse_starlette.sse import EventSourceResponse
 
 from inferagate.api.execution import BackendExecutor
-from inferagate.api.usage import UsageRecorder
+from inferagate.api.usage import UsageRecorder, reported_tokens
 from inferagate.auth.budget import Reservation
 from inferagate.auth.middleware import AuthContext
 from inferagate.config import BackendConfig
@@ -146,15 +146,18 @@ class StreamRelay:
             latencia = time.perf_counter() - t0
             if ok:
                 self.executor.success(backend, permiso)
-            if uso:
-                tokens_in = int(uso.get("prompt_tokens", 0))
-                tokens_out = int(uso.get("completion_tokens", 0))
-            else:
+            # Campo a campo: un usage parcial o con `null` no debe facturar 0
+            # ni reventar el `finally` con un int(None).
+            tokens_in = reported_tokens(uso, "prompt_tokens")
+            if tokens_in is None:
                 texto_entrada = " ".join(
                     str(m.get("content", "")) for m in mensajes_originales
+                    if isinstance(m, dict)
                 )
-                texto_salida = "".join(partes_out)
                 tokens_in = self._estimar(texto_entrada, backend.model)
+            tokens_out = reported_tokens(uso, "completion_tokens")
+            if tokens_out is None:
+                texto_salida = "".join(partes_out)
                 tokens_out = self._estimar(texto_salida, backend.model) if texto_salida else 0
             coste = self.pricebook.cost_eur(backend.model, tokens_in, tokens_out)
             self.usage.observe(

@@ -3,12 +3,30 @@ de presupuesto y fila en la tabla usage (en threadpool, sin bloquear el loop).""
 
 from __future__ import annotations
 
+from typing import Any
+
 from anyio import to_thread
 
 from inferagate.auth.budget import BudgetLedger, Reservation
 from inferagate.auth.middleware import AuthContext
 from inferagate.db import Usage
 from inferagate.telemetry import metrics
+
+
+def reported_tokens(uso: Any, campo: str) -> int | None:
+    """Tokens que el backend dice haber usado, o None si no los reporta bien.
+
+    ``usage`` ausente, ``null`` o con valores no numéricos/negativos cuenta
+    como «no reportado»: quien llama estima en ese caso. Facturar 0 dejaba
+    gratis (y fuera del presupuesto) cualquier backend que omitiera usage, y
+    un ``int(None)`` reventaba la respuesta tras haber consumido el backend.
+    """
+    if not isinstance(uso, dict):
+        return None
+    valor = uso.get(campo)
+    if isinstance(valor, bool) or not isinstance(valor, int | float):
+        return None
+    return int(valor) if valor >= 0 else None
 
 
 class UsageRecorder:

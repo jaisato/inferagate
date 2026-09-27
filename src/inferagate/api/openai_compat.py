@@ -26,7 +26,7 @@ from fastapi.responses import JSONResponse, Response
 
 from inferagate.api.execution import BackendExecutor
 from inferagate.api.streaming import GuardedStreamResponse, StreamRelay
-from inferagate.api.usage import UsageRecorder
+from inferagate.api.usage import UsageRecorder, reported_tokens
 from inferagate.auth.budget import BudgetExceeded, BudgetLedger, Reservation
 from inferagate.auth.middleware import AuthContext
 from inferagate.cache.exact import build_key, should_cache
@@ -313,7 +313,7 @@ class Gateway:
             return _budget_error(auth, exc)
         try:
             return await self._chat_backends(
-                alias, chain, ab_group, payload, auth, cacheable, reserva
+                alias, chain, ab_group, payload, auth, cacheable, reserva, mensajes_originales
             )
         finally:
             reserva.release()  # no-op si se liquidó con el coste real
@@ -327,6 +327,7 @@ class Gateway:
         auth: AuthContext,
         cacheable: bool,
         reserva: Reservation,
+        mensajes_originales: list[dict[str, Any]] | None = None,
     ) -> Response:
         intentado = False
         fallos: list[Exception] = []
@@ -365,9 +366,25 @@ class Gateway:
                 return JSONResponse(cuerpo, status_code=resp.status_code)
 
             data = resp.json()
-            uso = data.get("usage") or {}
-            tokens_in = int(uso.get("prompt_tokens", 0))
-            tokens_out = int(uso.get("completion_tokens", 0))
+            uso = data.get("usage") if isinstance(data, dict) else None
+            # Sin usage reportado se estima (como en streaming): facturar 0
+            # dejaba esas peticiones gratis y fuera del presupuesto.
+            tokens_in = reported_tokens(uso, "prompt_tokens")
+            if tokens_in is None:
+                texto_entrada = " ".join(
+                    str(m.get("content", ""))
+                    for m in (mensajes_originales or payload.get("messages") or [])
+                    if isinstance(m, dict)
+                )
+                tokens_in = estimate_tokens(texto_entrada, backend.model)
+            tokens_out = reported_tokens(uso, "completion_tokens")
+            if tokens_out is None:
+                texto_salida = "".join(
+                    str((c.get("message") or {}).get("content") or "")
+                    for c in (data.get("choices") or [] if isinstance(data, dict) else [])
+                    if isinstance(c, dict)
+                )
+                tokens_out = estimate_tokens(texto_salida, backend.model) if texto_salida else 0
             coste = self.pricebook.cost_eur(backend.model, tokens_in, tokens_out)
 
             self.usage.observe(
@@ -562,7 +579,9 @@ class Gateway:
         except BudgetExceeded as exc:
             return _budget_error(auth, exc)
         try:
-            return await self._embed_backends(alias, chain, ab_group, payload, auth, reserva)
+            return await self._embed_backends(
+                alias, chain, ab_group, payload, auth, reserva, entrada_original
+            )
         finally:
             reserva.release()
 
@@ -574,6 +593,7 @@ class Gateway:
         payload: dict[str, Any],
         auth: AuthContext,
         reserva: Reservation,
+        entrada_original: Any = None,
     ) -> Response:
         intentado = False
         fallos: list[Exception] = []
@@ -608,8 +628,12 @@ class Gateway:
                 return JSONResponse(cuerpo, status_code=resp.status_code)
 
             data = resp.json()
-            uso = data.get("usage") or {}
-            tokens_in = int(uso.get("prompt_tokens", 0))
+            uso = data.get("usage") if isinstance(data, dict) else None
+            tokens_in = reported_tokens(uso, "prompt_tokens")
+            if tokens_in is None:
+                entrada = entrada_original if entrada_original is not None else payload.get("input")
+                textos = entrada if isinstance(entrada, list) else [entrada]
+                tokens_in = estimate_tokens(" ".join(str(t) for t in textos), backend.model)
             coste = self.pricebook.cost_eur(backend.model, tokens_in, 0)
             self.usage.observe(
                 alias,
