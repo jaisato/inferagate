@@ -38,6 +38,12 @@ class BackendExecutor:
     def failure(self, backend: BackendConfig, permit: BreakerPermit) -> None:
         self.breakers.get(backend.name).record_failure(permit)
 
+    def abandon(self, backend: BackendConfig, permit: BreakerPermit) -> None:
+        """Para el `finally` de quien posee el permiso: si la llamada salió sin
+        veredicto (excepción no capturada, stream nunca iterado) cuenta como
+        fallo; si ya hubo success/failure no hace nada."""
+        self.breakers.get(backend.name).abandon(permit)
+
     async def with_retries(self, llamada, backend: BackendConfig):
         """Reintentos con backoff exponencial ante timeout/transporte/5xx."""
         ultima: Exception | None = None

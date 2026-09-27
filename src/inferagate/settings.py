@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     # --- Circuit breaker ---
     breaker_failure_threshold: int = 5  # fallos consecutivos para abrir
     breaker_cooldown_seconds: float = 30.0  # tiempo en abierto antes de half-open
+    # Si la sonda de half-open no emite veredicto en este tiempo (petición
+    # colgada, stream nunca iterado) cuenta como fallo y el breaker reabre.
+    breaker_probe_timeout_seconds: float = 120.0
 
     # --- Caché exacta ---
     cache_enabled: bool = True

@@ -68,6 +68,11 @@ Otras decisiones de implementación:
 
 - **Circuit breaker por backend** con estados closed/open/half-open (una única
   sonda en half-open), umbral de fallos y cooldown configurables por entorno.
+  La sonda caduca (`IG_BREAKER_PROBE_TIMEOUT_SECONDS`): si no emite veredicto
+  a tiempo cuenta como fallo y el breaker reabre, y todo permiso que sale de
+  su `try/finally` sin veredicto (excepción no prevista, stream nunca
+  iterado) se registra como fallo; el backend nunca queda bloqueado hasta el
+  reinicio.
 - **Los 4xx no hacen fallback** (son errores del cliente y se reenvían tal
   cual); solo 5xx/timeout disparan reintentos y salto al siguiente backend.
 - **Política de cacheo conservadora**: solo no-stream, `temperature <= 0.2` y

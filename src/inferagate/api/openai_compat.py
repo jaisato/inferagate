@@ -33,6 +33,7 @@ from inferagate.config import BackendConfig
 from inferagate.guardrails import GuardrailBlocked
 from inferagate.guardrails.injection import apply_injection
 from inferagate.guardrails.pii import apply_pii
+from inferagate.routing.breaker import BreakerPermit
 from inferagate.routing.providers.openai_like import (
     BackendClientError,
     BackendHTTPError,
@@ -312,6 +313,7 @@ class Gateway:
                 resp = await self.executor.with_retries(
                     lambda b=backend: chat_completions(self.http, b, payload), backend
                 )
+                self.executor.success(backend, permiso)
             except (httpx.TransportError, BackendHTTPError) as exc:
                 self.executor.failure(backend, permiso)
                 self.usage.count_error(alias, backend.name)
@@ -320,8 +322,10 @@ class Gateway:
                     extra={"backend": backend.name, "error": str(exc)},
                 )
                 continue
-
-            self.executor.success(backend, permiso)
+            finally:
+                # Salida sin veredicto (excepción no prevista): cuenta como fallo
+                # y, si era la sonda de half-open, libera su plaza.
+                self.executor.abandon(backend, permiso)
             latencia = time.perf_counter() - t0
 
             if resp.status_code >= 400:  # 4xx: error del cliente, passthrough sin fallback
@@ -443,6 +447,7 @@ class Gateway:
             if permiso is None:
                 continue
             intentado = True
+            entregado = False  # el permiso pasa al relay al devolver el SSE
             try:
                 agen, primero = await self.stream_relay.open(self.http, backend, payload)
             except BackendClientError as exc:
@@ -460,19 +465,31 @@ class Gateway:
                     extra={"backend": backend.name, "error": str(exc)},
                 )
                 continue
+            else:
+                ttft = time.perf_counter() - t0
+                metrics.TTFT.labels(alias=alias, backend=backend.name).observe(ttft)
 
-            ttft = time.perf_counter() - t0
-            metrics.TTFT.labels(alias=alias, backend=backend.name).observe(ttft)
+                generador = self.stream_relay.relay(
+                    alias, backend, ab_group, auth, agen, primero, t0, mensajes_originales,
+                    permiso, reserva,
+                )
 
-            generador = self.stream_relay.relay(
-                alias, backend, ab_group, auth, agen, primero, t0, mensajes_originales,
-                permiso, reserva,
-            )
-            return GuardedStreamResponse(
-                generador,
-                on_close=reserva.release,
-                headers={"X-InferaGate-Backend": backend.name, "X-InferaGate-Cache": "bypass"},
-            )
+                def _cerrar(b: BackendConfig = backend, p: BreakerPermit = permiso) -> None:
+                    reserva.release()
+                    self.executor.abandon(b, p)
+
+                entregado = True
+                return GuardedStreamResponse(
+                    generador,
+                    on_close=_cerrar,
+                    headers={
+                        "X-InferaGate-Backend": backend.name,
+                        "X-InferaGate-Cache": "bypass",
+                    },
+                )
+            finally:
+                if not entregado:
+                    self.executor.abandon(backend, permiso)
 
         if not intentado:
             return _error(
@@ -544,6 +561,7 @@ class Gateway:
                 resp = await self.executor.with_retries(
                     lambda b=backend: embeddings(self.http, b, payload), backend
                 )
+                self.executor.success(backend, permiso)
             except (httpx.TransportError, BackendHTTPError) as exc:
                 self.executor.failure(backend, permiso)
                 self.usage.count_error(alias, backend.name)
@@ -552,8 +570,8 @@ class Gateway:
                     extra={"backend": backend.name, "error": str(exc)},
                 )
                 continue
-
-            self.executor.success(backend, permiso)
+            finally:
+                self.executor.abandon(backend, permiso)
             latencia = time.perf_counter() - t0
             if resp.status_code >= 400:
                 try:

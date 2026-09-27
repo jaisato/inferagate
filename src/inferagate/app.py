@@ -85,6 +85,7 @@ def create_app(
         breakers=BreakerRegistry(
             failure_threshold=settings.breaker_failure_threshold,
             cooldown_seconds=settings.breaker_cooldown_seconds,
+            probe_timeout_seconds=settings.breaker_probe_timeout_seconds,
         ),
         pricebook=PriceBook(prices_cfg),
         exact_cache=ExactCache(
