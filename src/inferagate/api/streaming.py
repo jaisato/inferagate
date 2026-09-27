@@ -19,7 +19,12 @@ import httpx
 from sse_starlette.sse import EventSourceResponse
 
 from inferagate.api.execution import BackendExecutor
-from inferagate.api.usage import UsageRecorder, completion_text, prompt_text, reported_tokens
+from inferagate.api.usage import (
+    UsageRecorder,
+    completion_text,
+    estimate_prompt_tokens,
+    reported_tokens,
+)
 from inferagate.auth.budget import Reservation
 from inferagate.auth.middleware import AuthContext
 from inferagate.config import BackendConfig
@@ -152,8 +157,9 @@ class StreamRelay:
             # ni reventar el `finally` con un int(None).
             tokens_in = reported_tokens(uso, "prompt_tokens")
             if tokens_in is None:
-                texto_entrada = prompt_text(mensajes_originales, payload)
-                tokens_in = self._estimar(texto_entrada, backend.model)
+                tokens_in = estimate_prompt_tokens(
+                    mensajes_originales, payload, backend.model, self._estimar
+                )
             tokens_out = reported_tokens(uso, "completion_tokens")
             if tokens_out is None:
                 texto_salida = "".join(partes_out)

@@ -160,18 +160,23 @@ async def test_estimate_uses_max_tokens_and_priciest_backend_in_chain(app):
     gw = app.state.gateway
     chain, _ = gw.router.chain_for("fast")  # model-a (1/2 €) y model-b (0.5/1.5 €)
     mensajes = [{"role": "user", "content": _PROMPT_40}]
-    assert gw._estimate_chat(chain, {"max_tokens": 1000}, mensajes) == pytest.approx(0.00201)
+    # Entrada: "user " + 40 chars → 11 tokens (4 chars/token) + 4 de enmarcado
+    # del mensaje + 3 de cebado de la respuesta = 18 tokens a 1 €/1M.
+    entrada = 18e-6
+    assert gw._estimate_chat(chain, {"max_tokens": 1000}, mensajes) == pytest.approx(
+        entrada + 1000 * 2e-6
+    )
     # n multiplica la salida; max_completion_tokens tiene prioridad sobre max_tokens.
     assert gw._estimate_chat(
         chain, {"max_tokens": 1000, "max_completion_tokens": 100, "n": 2}, mensajes
-    ) == pytest.approx(10e-6 + 200 * 2e-6)
+    ) == pytest.approx(entrada + 200 * 2e-6)
     # Sin límite explícito (o inválido) se usa IG_BUDGET_ESTIMATE_MAX_TOKENS.
     por_defecto = gw.settings.budget_estimate_max_tokens
     assert gw._estimate_chat(chain, {}, mensajes) == pytest.approx(
-        10e-6 + por_defecto * 2e-6
+        entrada + por_defecto * 2e-6
     )
     assert gw._estimate_chat(chain, {"max_tokens": "muchos"}, mensajes) == pytest.approx(
-        10e-6 + por_defecto * 2e-6
+        entrada + por_defecto * 2e-6
     )
 
 

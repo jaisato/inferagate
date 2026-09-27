@@ -29,7 +29,7 @@ from inferagate.api.streaming import GuardedStreamResponse, StreamRelay
 from inferagate.api.usage import (
     UsageRecorder,
     completion_text,
-    prompt_text,
+    estimate_prompt_tokens,
     reported_tokens,
 )
 from inferagate.auth.budget import BudgetExceeded, BudgetLedger, Reservation
@@ -227,23 +227,18 @@ class Gateway:
 
     # ------------------------------------------------------------ presupuesto
 
-    def _estimate_cost(
-        self, chain: list[BackendConfig], texto_entrada: str, tokens_out: int
-    ) -> float:
-        """Cota superior del coste: el backend más caro de la cadena de fallback."""
-        tokens_in = estimate_tokens(texto_entrada, chain[0].model)
-        return max(self.pricebook.cost_eur(b.model, tokens_in, tokens_out) for b in chain)
-
     def _estimate_chat(
         self, chain: list[BackendConfig], payload: dict[str, Any], mensajes: list[dict[str, Any]]
     ) -> float:
-        """Coste estimado de un chat: tokens de entrada reales × max_tokens de salida."""
-        texto = prompt_text(mensajes, payload)
+        """Cota superior del coste de un chat en el backend más caro de la cadena:
+        tokens de entrada estimados × max_tokens de salida."""
+        tokens_in = estimate_prompt_tokens(mensajes, payload, chain[0].model, estimate_tokens)
         limite = payload.get("max_completion_tokens")
         if limite is None:
             limite = payload.get("max_tokens")
         tokens_out = _entero(limite, self.settings.budget_estimate_max_tokens)
-        return self._estimate_cost(chain, texto, tokens_out * _entero(payload.get("n"), 1))
+        tokens_out *= _entero(payload.get("n"), 1)
+        return max(self.pricebook.cost_eur(b.model, tokens_in, tokens_out) for b in chain)
 
     def _estimate_embed(self, chain: list[BackendConfig], entrada: Any) -> float:
         tokens_in = estimate_embedding_tokens(entrada, chain[0].model)
@@ -403,10 +398,12 @@ class Gateway:
             # dejaba esas peticiones gratis y fuera del presupuesto.
             tokens_in = reported_tokens(uso, "prompt_tokens")
             if tokens_in is None:
-                texto_entrada = prompt_text(
-                    mensajes_originales or payload.get("messages"), payload
+                tokens_in = estimate_prompt_tokens(
+                    mensajes_originales or payload.get("messages"),
+                    payload,
+                    backend.model,
+                    estimate_tokens,
                 )
-                tokens_in = estimate_tokens(texto_entrada, backend.model)
             tokens_out = reported_tokens(uso, "completion_tokens")
             if tokens_out is None:
                 texto_salida = "".join(

@@ -4,6 +4,7 @@ de presupuesto y fila en la tabla usage (en threadpool, sin bloquear el loop).""
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 from anyio import to_thread
@@ -48,15 +49,17 @@ def prompt_text(mensajes: Any, payload: dict[str, Any] | None = None) -> str:
     """Texto de entrada para estimar tokens cuando no hay ``prompt_tokens``.
 
     Además del ``content`` de cada mensaje cuenta lo que también ocupa prompt:
-    ``tool_calls``/``function_call`` de los mensajes del asistente, ``name`` y
-    las definiciones de herramientas del payload. Solo contar ``content``
-    infraestimaba (y liberaba casi toda la reserva de) peticiones con tools.
+    ``role``, ``name``, ``tool_call_id``, ``tool_calls``/``function_call`` de
+    los mensajes del asistente y las definiciones de herramientas del payload.
+    Solo contar ``content`` infraestimaba (y liberaba casi toda la reserva de)
+    peticiones con tools. El enmarcado por mensaje lo añade
+    :func:`estimate_prompt_tokens`.
     """
     partes: list[str] = []
     for m in mensajes or []:
         if not isinstance(m, dict):
             continue
-        for campo in ("content", "name", "tool_calls", "function_call"):
+        for campo in ("role", "content", "name", "tool_call_id", "tool_calls", "function_call"):
             texto = _texto(m.get(campo))
             if texto:
                 partes.append(texto)
@@ -65,6 +68,31 @@ def prompt_text(mensajes: Any, payload: dict[str, Any] | None = None) -> str:
         if texto:
             partes.append(texto)
     return " ".join(partes)
+
+
+# Enmarcado de la plantilla de chat (fórmula del cookbook de OpenAI): unos 4
+# tokens por mensaje (separadores de inicio/fin y rol) más 3 del cebado de la
+# respuesta del asistente. Sin esto, muchos mensajes cortos o vacíos se
+# estimaban como ~1 token en total.
+TOKENS_POR_MENSAJE = 4
+TOKENS_CEBADO_RESPUESTA = 3
+
+
+def estimate_prompt_tokens(
+    mensajes: Any,
+    payload: dict[str, Any] | None,
+    model: str,
+    estimador: Callable[[str, str], int],
+) -> int:
+    """Tokens de entrada estimados de un chat: texto facturable + enmarcado.
+
+    Una sola fórmula para la reserva de presupuesto y para la liquidación sin
+    ``prompt_tokens`` (no streaming y streaming).
+    """
+    texto = prompt_text(mensajes, payload)
+    n = sum(1 for m in mensajes or [] if isinstance(m, dict))
+    contenido = estimador(texto, model) if texto else 0
+    return contenido + n * TOKENS_POR_MENSAJE + TOKENS_CEBADO_RESPUESTA
 
 
 def _llamadas_texto(fuente: dict[str, Any]) -> list[str]:

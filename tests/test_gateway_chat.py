@@ -367,3 +367,32 @@ async def test_embeddings_tokenizados_sin_usage_cuentan_ids(app, client, clave):
         with app.state.session_factory() as session:
             fila = session.query(Usage).order_by(Usage.id.desc()).first()
         assert fila.tokens_in == esperado
+
+
+async def test_sin_prompt_tokens_cuenta_enmarcado_por_mensaje(app, client, clave):
+    """Muchos mensajes vacíos se estimaban como ~1 token: falta el enmarcado de
+    la plantilla (rol, separadores) que el backend sí factura por mensaje."""
+    from inferagate.api.usage import TOKENS_CEBADO_RESPUESTA, TOKENS_POR_MENSAJE
+
+    n = 50
+    mensajes = [{"role": "user", "content": ""} for _ in range(n)]
+    cuerpo = chat_response()
+    cuerpo["usage"] = {"prompt_tokens": None, "completion_tokens": 3}
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=cuerpo)
+        )
+        r = await client.post(
+            "/v1/chat/completions", json=_peticion(messages=mensajes), headers=_headers(clave)
+        )
+    assert r.status_code == 200
+    with app.state.session_factory() as session:
+        fila = session.query(Usage).order_by(Usage.id.desc()).first()
+    assert fila.tokens_in >= n * TOKENS_POR_MENSAJE + TOKENS_CEBADO_RESPUESTA
+    # La reserva usa la misma fórmula.
+    gw = app.state.gateway
+    chain, _ = gw.router.chain_for("fast")
+    minimo = n * TOKENS_POR_MENSAJE + TOKENS_CEBADO_RESPUESTA
+    assert gw._estimate_chat(chain, {"max_tokens": 0}, mensajes) >= max(
+        gw.pricebook.cost_eur(b.model, minimo, 0) for b in chain
+    )

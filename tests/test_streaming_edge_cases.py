@@ -13,6 +13,7 @@ import respx
 from httpx import Response
 
 from inferagate.api import openai_compat
+from inferagate.api.usage import TOKENS_CEBADO_RESPUESTA, TOKENS_POR_MENSAJE
 from inferagate.db import Usage
 from tests.conftest import crear_clave
 
@@ -41,6 +42,13 @@ def _peticion(contenido: str = "Saluda") -> dict:
         "messages": [{"role": "user", "content": contenido}],
         "stream": True,
     }
+
+
+def _entrada_estimada(contenido: str) -> int:
+    """Estimación de un único mensaje de usuario con la heurística de 4 chars/token:
+    texto facturable (rol + contenido) más el enmarcado de la plantilla."""
+    texto = f"user {contenido}"
+    return max(1, len(texto) // 4) + TOKENS_POR_MENSAJE + TOKENS_CEBADO_RESPUESTA
 
 
 def _datos_sse(texto: str) -> list[str]:
@@ -81,7 +89,7 @@ async def test_streaming_backend_drop_mid_stream_emits_error_and_done(app, clien
 
 async def test_streaming_usage_missing_estimates_from_original_messages(app, client):
     clave = crear_clave(app, name="sin-usage", pii_mode="off")
-    contenido = "hola " * 20  # 100 chars → 25 tokens con la heurística
+    contenido = "hola " * 20  # 100 chars → 25 tokens (+ rol y enmarcado)
     with respx.mock(assert_all_called=True) as mock:
         mock.post("http://backend-a.test/v1/chat/completions").mock(
             return_value=Response(
@@ -95,7 +103,7 @@ async def test_streaming_usage_missing_estimates_from_original_messages(app, cli
         )
     assert r.status_code == 200
     fila = _ultima_fila(app)
-    assert fila.tokens_in == max(1, len(contenido) // 4)
+    assert fila.tokens_in == _entrada_estimada(contenido)
     assert fila.tokens_out == max(1, len("Hola mundo") // 4)
 
 
@@ -123,7 +131,7 @@ async def test_estimation_uses_pre_guardrail_messages(app, client):
     assert len(enviado) != len(contenido)
     # ...pero la facturación estima sobre el mensaje original del cliente.
     fila = _ultima_fila(app)
-    assert fila.tokens_in == max(1, len(contenido) // 4)
+    assert fila.tokens_in == _entrada_estimada(contenido)
 
 
 def test_tiktoken_estimation_when_available(monkeypatch):

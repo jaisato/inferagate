@@ -216,3 +216,28 @@ async def test_streaming_sin_usage_cuenta_refusal(app, client, clave):
     with app.state.session_factory() as session:
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
     assert fila.tokens_out >= (2 * len(trozo)) // 8
+
+
+async def test_streaming_sin_prompt_tokens_cuenta_enmarcado_por_mensaje(app, client, clave):
+    """N mensajes vacíos deben estimarse al menos como N × enmarcado por mensaje."""
+    from inferagate.api.usage import TOKENS_CEBADO_RESPUESTA, TOKENS_POR_MENSAJE
+
+    n = 50
+    cuerpo = (
+        _chunk({"role": "assistant", "content": "ok"})
+        + _chunk({}, usage={"prompt_tokens": None, "completion_tokens": 1})
+        + b"data: [DONE]\n\n"
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, content=cuerpo, headers={"content-type": "text/event-stream"})
+        )
+        r = await client.post(
+            "/v1/chat/completions",
+            json=_peticion(messages=[{"role": "user", "content": ""} for _ in range(n)]),
+            headers={"Authorization": f"Bearer {clave}"},
+        )
+    assert r.status_code == 200
+    with app.state.session_factory() as session:
+        fila = session.query(Usage).order_by(Usage.id.desc()).first()
+    assert fila.tokens_in >= n * TOKENS_POR_MENSAJE + TOKENS_CEBADO_RESPUESTA
