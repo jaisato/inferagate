@@ -276,3 +276,40 @@ async def test_streaming_sin_usage_cuenta_razonamiento(app, client, clave):
         with app.state.session_factory() as session:
             fila = session.query(Usage).order_by(Usage.id.desc()).first()
         assert fila.tokens_out >= (2 * len(trozo)) // 8, deltas[0].keys()
+
+
+async def test_streaming_sin_usage_cuenta_audio(app, client, clave):
+    """`delta.audio` con transcripción o solo con datos base64."""
+    import base64
+
+    from inferagate.api.usage import AUDIO_BYTES_POR_TOKEN
+
+    trozo = "Hola, esta es una respuesta hablada bastante larga. " * 5
+    datos = base64.b64encode(b"\x00" * 10_000).decode()
+    variantes = [
+        ([{"audio": {"id": "a1", "transcript": trozo}}, {"audio": {"transcript": trozo}}],
+         (2 * len(trozo)) // 8),
+        ([{"audio": {"id": "a2", "data": datos}}, {"audio": {"data": datos}}],
+         20_000 // AUDIO_BYTES_POR_TOKEN),
+    ]
+    for deltas, minimo in variantes:
+        cuerpo = (
+            b"".join(_chunk({"role": "assistant", "content": None, **d}) for d in deltas)
+            + _chunk({}, usage={"prompt_tokens": 5, "completion_tokens": None})
+            + b"data: [DONE]\n\n"
+        )
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("http://backend-a.test/v1/chat/completions").mock(
+                return_value=Response(
+                    200, content=cuerpo, headers={"content-type": "text/event-stream"}
+                )
+            )
+            r = await client.post(
+                "/v1/chat/completions",
+                json=_peticion(),
+                headers={"Authorization": f"Bearer {clave}"},
+            )
+        assert r.status_code == 200
+        with app.state.session_factory() as session:
+            fila = session.query(Usage).order_by(Usage.id.desc()).first()
+        assert fila.tokens_out >= minimo, deltas[0]["audio"].keys()

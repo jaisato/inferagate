@@ -421,3 +421,32 @@ async def test_sin_completion_tokens_cuenta_razonamiento(app, client, clave):
         with app.state.session_factory() as session:
             fila = session.query(Usage).order_by(Usage.id.desc()).first()
         assert fila.tokens_out >= len(razonamiento) // 8, extra.keys()
+
+
+async def test_sin_completion_tokens_cuenta_audio(app, client, clave):
+    """Salida solo de audio (`content: null`): se cuenta la transcripción o,
+    si solo llegan los datos, una cota por bytes; antes se facturaban 0."""
+    import base64
+
+    from inferagate.api.usage import AUDIO_BYTES_POR_TOKEN
+
+    transcripcion = "Hola, esta es una respuesta hablada bastante larga. " * 10
+    datos = base64.b64encode(b"\x00" * 20_000).decode()
+    variantes = [
+        ({"id": "a1", "transcript": transcripcion}, len(transcripcion) // 8),
+        ({"id": "a2", "data": datos}, 20_000 // AUDIO_BYTES_POR_TOKEN),
+    ]
+    for i, (audio, minimo) in enumerate(variantes):
+        cuerpo = chat_response()
+        cuerpo["choices"][0]["message"] = {"role": "assistant", "content": None, "audio": audio}
+        cuerpo["usage"] = {"prompt_tokens": 10, "completion_tokens": None}
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("http://backend-a.test/v1/chat/completions").mock(
+                return_value=Response(200, json=cuerpo)
+            )
+            peticion = _peticion(messages=[{"role": "user", "content": f"Habla {i}"}])
+            r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
+        assert r.status_code == 200
+        with app.state.session_factory() as session:
+            fila = session.query(Usage).order_by(Usage.id.desc()).first()
+        assert fila.tokens_out >= minimo, audio.keys()

@@ -20,8 +20,8 @@ from sse_starlette.sse import EventSourceResponse
 
 from inferagate.api.execution import BackendExecutor
 from inferagate.api.usage import (
+    CompletionEstimate,
     UsageRecorder,
-    completion_text,
     estimate_prompt_tokens,
     reported_tokens,
 )
@@ -106,7 +106,7 @@ class StreamRelay:
         el cliente aborta a mitad (CancelledError atraviesa el generador).
         """
         uso: dict[str, int] | None = None
-        partes_out: list[str] = []
+        salida = CompletionEstimate()
         ok = True
 
         def _procesar(chunk: str) -> None:
@@ -120,11 +120,10 @@ class StreamRelay:
             if isinstance(data.get("usage"), dict):
                 uso = data["usage"]
             for eleccion in data.get("choices") or []:
-                # Contenido y fragmentos de tool_calls/function_call (nombre y
-                # argumentos): una respuesta solo de tools no trae `content`.
-                texto = completion_text(eleccion.get("delta"))
-                if texto:
-                    partes_out.append(texto)
+                # Contenido, razonamiento, fragmentos de tool calls y audio:
+                # muchas respuestas no traen `content`.
+                if isinstance(eleccion, dict):
+                    salida.add(eleccion.get("delta"))
 
         try:
             _procesar(primero)
@@ -162,8 +161,7 @@ class StreamRelay:
                 )
             tokens_out = reported_tokens(uso, "completion_tokens")
             if tokens_out is None:
-                texto_salida = "".join(partes_out)
-                tokens_out = self._estimar(texto_salida, backend.model) if texto_salida else 0
+                tokens_out = salida.tokens(backend.model, self._estimar)
             coste = self.pricebook.cost_eur(backend.model, tokens_in, tokens_out)
             self.usage.observe(
                 alias,

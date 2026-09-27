@@ -151,7 +151,52 @@ def completion_text(mensaje: Any) -> str:
         texto for texto in (mensaje.get("content"), mensaje.get("refusal"))
         if isinstance(texto, str)
     ]
+    audio = mensaje.get("audio")
+    transcripcion = audio.get("transcript") if isinstance(audio, dict) else None
+    if isinstance(transcripcion, str):
+        partes.append(transcripcion)  # salida de audio: su transcripción
     return "".join(partes + _razonamiento_texto(mensaje) + _llamadas_texto(mensaje))
+
+
+# Audio generado sin transcripción: cota conservadora de ~200 bytes de audio
+# por token (≈20 tokens/s a 32 kbps; con PCM sobreestima, nunca factura 0).
+AUDIO_BYTES_POR_TOKEN = 200
+
+
+class CompletionEstimate:
+    """Acumula la salida generada (``message`` o ``delta``) para estimar
+    ``completion_tokens`` cuando el backend no los reporta.
+
+    Texto (contenido, refusal, razonamiento, tool calls, transcripción del
+    audio) se estima con el tokenizador; el audio que solo llega como
+    ``audio.data`` (base64) se estima por bytes, y solo si no hubo
+    transcripción para no contar dos veces la misma salida.
+    """
+
+    def __init__(self) -> None:
+        self._partes: list[str] = []
+        self._bytes_audio = 0
+        self._con_transcripcion = False
+
+    def add(self, mensaje: Any) -> None:
+        texto = completion_text(mensaje)
+        if texto:
+            self._partes.append(texto)
+        audio = mensaje.get("audio") if isinstance(mensaje, dict) else None
+        if not isinstance(audio, dict):
+            return
+        if isinstance(audio.get("transcript"), str) and audio["transcript"]:
+            self._con_transcripcion = True
+        datos = audio.get("data")
+        if isinstance(datos, str):
+            self._bytes_audio += len(datos) * 3 // 4  # base64 → bytes
+
+    def tokens(self, model: str, estimador: Callable[[str, str], int]) -> int:
+        texto = "".join(self._partes)
+        total = estimador(texto, model) if texto else 0
+        if self._bytes_audio and not self._con_transcripcion:
+            total += max(1, -(-self._bytes_audio // AUDIO_BYTES_POR_TOKEN))
+        return total
 
 
 class UsageRecorder:

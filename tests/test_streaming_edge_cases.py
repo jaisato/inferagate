@@ -136,7 +136,7 @@ async def test_estimation_uses_pre_guardrail_messages(app, client):
 
 def test_tiktoken_estimation_when_available(monkeypatch):
     class _Encoder:
-        def encode(self, texto: str) -> list[str]:
+        def encode(self, texto: str, **_: object) -> list[str]:
             return texto.split()  # un token por palabra, determinista
 
     def _encoding_for_model(modelo: str) -> _Encoder:
@@ -159,3 +159,33 @@ def test_estimation_fallback_without_tiktoken(monkeypatch):
 
     assert openai_compat.estimate_tokens("x" * 40, "cualquier-modelo") == 10
     assert openai_compat.estimate_tokens("", "cualquier-modelo") == 1
+
+
+def test_tiktoken_special_tokens_in_text_do_not_raise(monkeypatch):
+    """tiktoken lanza ValueError ante «<|endoftext|>» salvo disallowed_special=();
+    ese texto lo controla el cliente (mensajes, tools, response_format)."""
+
+    class _EncoderEstricto:
+        def encode(self, texto: str, *, disallowed_special="all", **_: object) -> list[str]:
+            if "<|endoftext|>" in texto and disallowed_special == "all":
+                raise ValueError("Encountered text corresponding to disallowed special token")
+            return texto.split()
+
+    falso = types.SimpleNamespace(encoding_for_model=lambda modelo: _EncoderEstricto())
+    monkeypatch.setitem(sys.modules, "tiktoken", falso)
+    monkeypatch.setattr(openai_compat, "_ENCODERS", {})
+
+    # Cuenta con el tokenizador (3 «palabras»), no con la heurística (26 // 4 = 6).
+    assert openai_compat.estimate_tokens("uno <|endoftext|> dos", "modelo") == 3
+
+
+def test_tiktoken_failure_falls_back_to_heuristic(monkeypatch):
+    class _EncoderRoto:
+        def encode(self, texto: str, **_: object) -> list[str]:
+            raise ValueError("fallo inesperado")
+
+    falso = types.SimpleNamespace(encoding_for_model=lambda modelo: _EncoderRoto())
+    monkeypatch.setitem(sys.modules, "tiktoken", falso)
+    monkeypatch.setattr(openai_compat, "_ENCODERS", {})
+
+    assert openai_compat.estimate_tokens("x" * 40, "modelo") == 10

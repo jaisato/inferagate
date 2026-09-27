@@ -27,8 +27,8 @@ from fastapi.responses import JSONResponse, Response
 from inferagate.api.execution import BackendExecutor
 from inferagate.api.streaming import GuardedStreamResponse, StreamRelay
 from inferagate.api.usage import (
+    CompletionEstimate,
     UsageRecorder,
-    completion_text,
     estimate_prompt_tokens,
     reported_tokens,
 )
@@ -142,7 +142,13 @@ def estimate_tokens(text: str, model: str) -> int:
     """
     encoder = _encoder(model)
     if encoder is not None:
-        return max(1, len(encoder.encode(text)))
+        try:
+            # El texto viene del cliente o del backend (mensajes, tools,
+            # response_format...): «<|endoftext|>» y demás tokens especiales
+            # se cuentan como texto normal en vez de hacer lanzar a tiktoken.
+            return max(1, len(encoder.encode(text, disallowed_special=())))
+        except Exception:  # noqa: BLE001 - estimar nunca debe romper la petición
+            logger.warning("tiktoken no pudo tokenizar; se usa la heurística")
     return max(1, len(text) // 4)
 
 
@@ -406,12 +412,11 @@ class Gateway:
                 )
             tokens_out = reported_tokens(uso, "completion_tokens")
             if tokens_out is None:
-                texto_salida = "".join(
-                    completion_text(c.get("message"))
-                    for c in (data.get("choices") or [] if isinstance(data, dict) else [])
-                    if isinstance(c, dict)
-                )
-                tokens_out = estimate_tokens(texto_salida, backend.model) if texto_salida else 0
+                salida = CompletionEstimate()
+                for c in data.get("choices") or [] if isinstance(data, dict) else []:
+                    if isinstance(c, dict):
+                        salida.add(c.get("message"))
+                tokens_out = salida.tokens(backend.model, estimate_tokens)
             coste = self.pricebook.cost_eur(backend.model, tokens_in, tokens_out)
 
             self.usage.observe(
