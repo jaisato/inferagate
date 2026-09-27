@@ -322,3 +322,48 @@ async def test_sin_completion_tokens_cuenta_tool_calls_generadas(app, client, cl
             fila = session.query(Usage).order_by(Usage.id.desc()).first()
         # Cota holgada: vale con tiktoken o con la heurística de 4 chars/token.
         assert fila.tokens_out >= len(argumentos) // 8
+
+
+async def test_sin_completion_tokens_cuenta_refusal(app, client, clave):
+    """Una negativa trae `content: null` y el texto en `message.refusal`."""
+    negativa = "No puedo ayudar con esa petición. " * 20
+    cuerpo = chat_response()
+    cuerpo["choices"][0]["message"] = {"role": "assistant", "content": None, "refusal": negativa}
+    cuerpo["usage"] = {"prompt_tokens": 10, "completion_tokens": None}
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=cuerpo)
+        )
+        peticion = _peticion(messages=[{"role": "user", "content": "Algo prohibido"}])
+        r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
+    assert r.status_code == 200
+    with app.state.session_factory() as session:
+        fila = session.query(Usage).order_by(Usage.id.desc()).first()
+    assert fila.tokens_out >= len(negativa) // 8
+
+
+async def test_embeddings_tokenizados_sin_usage_cuentan_ids(app, client, clave):
+    """Con entrada ya tokenizada se cuentan los IDs, no el texto decimal."""
+    respuesta = {
+        "object": "list",
+        "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+        "model": "model-emb",
+    }
+    casos = [
+        ([123456 + i for i in range(10)], 10),
+        ([[223456 + i for i in range(5)], [323456 + i for i in range(7)]], 12),
+    ]
+    for entrada, esperado in casos:
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("http://backend-emb.test/v1/embeddings").mock(
+                return_value=Response(200, json=respuesta)
+            )
+            r = await client.post(
+                "/v1/embeddings",
+                json={"model": "embed", "input": entrada},
+                headers=_headers(clave),
+            )
+        assert r.status_code == 200
+        with app.state.session_factory() as session:
+            fila = session.query(Usage).order_by(Usage.id.desc()).first()
+        assert fila.tokens_in == esperado

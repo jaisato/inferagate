@@ -192,3 +192,27 @@ async def test_streaming_sin_usage_cuenta_tool_calls_y_tools(app, client, clave)
         # Cotas holgadas: valen con tiktoken o con la heurística de 4 chars/token.
         assert fila.tokens_out >= (2 * len(trozo)) // 8
         assert fila.tokens_in >= len(json.dumps(herramienta, ensure_ascii=False)) // 8
+
+
+async def test_streaming_sin_usage_cuenta_refusal(app, client, clave):
+    """Las negativas llegan en `delta.refusal` con `content: null`."""
+    trozo = "No puedo ayudar con esa petición. " * 10
+    cuerpo = (
+        _chunk({"role": "assistant", "content": None, "refusal": trozo})
+        + _chunk({"refusal": trozo})
+        + _chunk({}, usage={"prompt_tokens": 5, "completion_tokens": None})
+        + b"data: [DONE]\n\n"
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, content=cuerpo, headers={"content-type": "text/event-stream"})
+        )
+        r = await client.post(
+            "/v1/chat/completions",
+            json=_peticion(),
+            headers={"Authorization": f"Bearer {clave}"},
+        )
+    assert r.status_code == 200
+    with app.state.session_factory() as session:
+        fila = session.query(Usage).order_by(Usage.id.desc()).first()
+    assert fila.tokens_out >= (2 * len(trozo)) // 8

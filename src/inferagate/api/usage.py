@@ -83,15 +83,18 @@ def _llamadas_texto(fuente: dict[str, Any]) -> list[str]:
 
 
 def completion_text(mensaje: Any) -> str:
-    """Texto generado de un ``message`` (o ``delta``): contenido + llamadas a tools.
+    """Texto generado de un ``message`` (o ``delta``): contenido, refusal y tool calls.
 
     Una respuesta solo de tool calls trae ``content: null``; sin contar el
     nombre y los argumentos generados se facturaban 0 tokens de salida.
     """
     if not isinstance(mensaje, dict):
         return ""
-    contenido = mensaje.get("content")
-    partes = [contenido] if isinstance(contenido, str) else []
+    # `refusal` (negativa del modelo, con `content: null`) también es salida.
+    partes = [
+        texto for texto in (mensaje.get("content"), mensaje.get("refusal"))
+        if isinstance(texto, str)
+    ]
     return "".join(partes + _llamadas_texto(mensaje))
 
 

@@ -146,6 +146,34 @@ def estimate_tokens(text: str, model: str) -> int:
     return max(1, len(text) // 4)
 
 
+def _ids_de_tokens(valor: Any) -> bool:
+    return isinstance(valor, list) and all(
+        isinstance(t, int) and not isinstance(t, bool) for t in valor
+    )
+
+
+def estimate_embedding_tokens(entrada: Any, model: str) -> int:
+    """Tokens de la entrada de /v1/embeddings cuando el backend no reporta usage.
+
+    La entrada puede venir ya tokenizada (lista de IDs o lista de listas de
+    IDs): entonces se cuentan los IDs; tokenizar su texto decimal
+    («1234, 5678») no tiene relación con los tokens reales.
+    """
+    if _ids_de_tokens(entrada) and entrada:
+        return len(entrada)
+    elementos = entrada if isinstance(entrada, list) else [entrada]
+    ids = 0
+    textos: list[str] = []
+    for elemento in elementos:
+        if _ids_de_tokens(elemento):
+            ids += len(elemento)
+        else:
+            textos.append(str(elemento))
+    if not textos:
+        return max(1, ids)
+    return ids + estimate_tokens(" ".join(textos), model)
+
+
 class Gateway:
     """Orquesta guardarraíles → caché → reserva → enrutado → telemetría → uso."""
 
@@ -218,9 +246,8 @@ class Gateway:
         return self._estimate_cost(chain, texto, tokens_out * _entero(payload.get("n"), 1))
 
     def _estimate_embed(self, chain: list[BackendConfig], entrada: Any) -> float:
-        textos = entrada if isinstance(entrada, list) else [entrada]
-        texto = " ".join(str(t) for t in textos)
-        return self._estimate_cost(chain, texto, 0)
+        tokens_in = estimate_embedding_tokens(entrada, chain[0].model)
+        return max(self.pricebook.cost_eur(b.model, tokens_in, 0) for b in chain)
 
     async def _reservar(self, auth: AuthContext, estimacion: float) -> Reservation:
         return await self.budget.reserve(
@@ -635,8 +662,7 @@ class Gateway:
             tokens_in = reported_tokens(uso, "prompt_tokens")
             if tokens_in is None:
                 entrada = entrada_original if entrada_original is not None else payload.get("input")
-                textos = entrada if isinstance(entrada, list) else [entrada]
-                tokens_in = estimate_tokens(" ".join(str(t) for t in textos), backend.model)
+                tokens_in = estimate_embedding_tokens(entrada, backend.model)
             coste = self.pricebook.cost_eur(backend.model, tokens_in, 0)
             self.usage.observe(
                 alias,
