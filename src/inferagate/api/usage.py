@@ -243,11 +243,14 @@ def estimate_prompt_tokens(
 
 
 def _llamadas_texto(fuente: dict[str, Any]) -> list[str]:
-    """Nombre y argumentos de ``tool_calls`` y del legado ``function_call``."""
+    """``id``, ``type``, nombre y argumentos de ``tool_calls`` y del legado
+    ``function_call`` (el enmarcado por llamada lo suma :class:`CompletionEstimate`)."""
     partes: list[str] = []
-    funciones = [
-        c.get("function") for c in fuente.get("tool_calls") or [] if isinstance(c, dict)
-    ]
+    funciones: list[Any] = []
+    for c in fuente.get("tool_calls") or []:
+        if isinstance(c, dict):
+            partes.extend(c[campo] for campo in ("id", "type") if isinstance(c.get(campo), str))
+            funciones.append(c.get("function"))
     funciones.append(fuente.get("function_call"))
     for f in funciones:
         if isinstance(f, dict):
@@ -302,6 +305,11 @@ def completion_text(mensaje: Any) -> str:
     return "".join(partes + _razonamiento_texto(mensaje) + _llamadas_texto(mensaje))
 
 
+# Enmarcado de cada tool call generada (tokens especiales, JSON de la llamada)
+# que no aparece como texto: cota conservadora por llamada.
+TOKENS_POR_LLAMADA = 12
+
+
 class _Eleccion:
     """Salida acumulada de una elección (``choices[i]``)."""
 
@@ -309,13 +317,17 @@ class _Eleccion:
         self.texto: list[str] = []
         self.transcripcion: list[str] = []
         self.audio_base64 = 0  # caracteres base64 de audio.data
+        # Llamadas distintas: en streaming una llamada llega troceada en varios
+        # deltas con el mismo `index`, y debe contar su enmarcado una sola vez.
+        self.llamadas: set[Any] = set()
 
 
 class CompletionEstimate:
     """Acumula la salida generada (``message`` o ``delta``, por elección) para
     estimar ``completion_tokens`` cuando el backend no los reporta.
 
-    El texto se estima con el tokenizador. El audio de cada elección cuenta
+    El texto se estima con el tokenizador, más ``TOKENS_POR_LLAMADA`` por cada
+    tool call distinta (o ``function_call``). El audio de cada elección cuenta
     como el máximo entre su transcripción tokenizada y la cota por bytes de
     ``audio.data``: son la misma salida en dos formas, así que no se suman,
     pero la transcripción (más corta) no debe tapar el audio, y la de una
@@ -333,6 +345,16 @@ class CompletionEstimate:
         texto = completion_text(mensaje)
         if texto:
             eleccion.texto.append(texto)
+        llamadas = mensaje.get("tool_calls")
+        for posicion, llamada in enumerate(llamadas if isinstance(llamadas, list) else []):
+            if isinstance(llamada, dict):
+                idx = llamada.get("index")
+                if isinstance(idx, int) and not isinstance(idx, bool):
+                    eleccion.llamadas.add(("tool", idx))
+                else:  # mensaje completo (no streaming): una llamada por elemento
+                    eleccion.llamadas.add(("tool", len(eleccion.llamadas), posicion))
+        if isinstance(mensaje.get("function_call"), dict):
+            eleccion.llamadas.add(("function_call",))
         audio = mensaje.get("audio")
         if not isinstance(audio, dict):
             return
@@ -346,6 +368,7 @@ class CompletionEstimate:
         for eleccion in self._elecciones.values():
             texto = "".join(eleccion.texto)
             total += estimador(texto, model) if texto else 0
+            total += TOKENS_POR_LLAMADA * len(eleccion.llamadas)
             transcripcion = "".join(eleccion.transcripcion)
             por_texto = estimador(transcripcion, model) if transcripcion else 0
             por_bytes = _tokens_por_bytes(eleccion.audio_base64) if eleccion.audio_base64 else 0

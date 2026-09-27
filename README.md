@@ -102,7 +102,9 @@ Otras decisiones de implementación:
   al precio del backend más caro de la cadena) bajo el candado de la clave.
   Si la estimación no cabe responde `429 budget_insufficient` sin gastar; al
   terminar (también en streaming y si el cliente aborta) la reserva se
-  liquida con el uso real. Un acierto de caché no cuesta y no necesita saldo.
+  liquida con el uso real. Si el backend no reporta `completion_tokens`, la
+  salida liquidada nunca baja de la reservada (el razonamiento oculto no es
+  visible en la respuesta). Un acierto de caché no cuesta y no necesita saldo.
 - **Privacidad por defecto**: los logs JSON nunca incluyen contenido de
   prompts (flag `IG_LOG_PROMPTS` solo para depuración local).
 

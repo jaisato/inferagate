@@ -106,7 +106,9 @@ async def test_streaming_usage_missing_estimates_from_original_messages(app, cli
     assert r.status_code == 200
     fila = _ultima_fila(app)
     assert fila.tokens_in == _entrada_estimada(contenido)
-    assert fila.tokens_out == 3  # "Hola mundo": ceil(10 / 4)
+    # "Hola mundo" son 3 tokens visibles, pero sin completion_tokens la salida
+    # se liquida a la reservada (IG_BUDGET_ESTIMATE_MAX_TOKENS sin max_tokens).
+    assert fila.tokens_out == app.state.gateway.settings.budget_estimate_max_tokens
 
 
 async def test_estimation_uses_pre_guardrail_messages(app, client):

@@ -265,12 +265,23 @@ class Gateway:
             estimate_tokens,
             self.settings.budget_estimate_file_ref_tokens,
         )
+        tokens_out = self._reserved_output_tokens(payload)
+        return max(self.pricebook.cost_eur(b.model, tokens_in, tokens_out) for b in chain)
+
+    def _reserved_output_tokens(self, payload: dict[str, Any]) -> int:
+        """Tokens de salida reservados: max_completion_tokens (o max_tokens, o
+        IG_BUDGET_ESTIMATE_MAX_TOKENS) × n.
+
+        También es el suelo de la salida liquidada cuando el backend no reporta
+        ``completion_tokens``: el razonamiento oculto de los modelos de
+        razonamiento no aparece en la respuesta y no se puede reconstruir, así
+        que en ese caso se mantiene la reserva en vez de liberarla.
+        """
         limite = payload.get("max_completion_tokens")
         if limite is None:
             limite = payload.get("max_tokens")
         tokens_out = _entero(limite, self.settings.budget_estimate_max_tokens)
-        tokens_out *= _entero(payload.get("n"), 1)
-        return max(self.pricebook.cost_eur(b.model, tokens_in, tokens_out) for b in chain)
+        return tokens_out * _entero(payload.get("n"), 1)
 
     def _estimate_embed(self, chain: list[BackendConfig], entrada: Any) -> float:
         tokens_in = estimate_embedding_tokens(entrada, chain[0].model)
@@ -444,7 +455,12 @@ class Gateway:
                 for posicion, c in enumerate(elecciones):
                     if isinstance(c, dict):
                         salida.add(c.get("message"), c.get("index", posicion))
-                tokens_out = salida.tokens(backend.model, estimate_tokens)
+                # Sin completion_tokens el razonamiento oculto es invisible:
+                # nunca por debajo de la salida reservada.
+                tokens_out = max(
+                    salida.tokens(backend.model, estimate_tokens),
+                    self._reserved_output_tokens(payload),
+                )
             coste = self.pricebook.cost_eur(backend.model, tokens_in, tokens_out)
 
             self.usage.observe(
@@ -576,7 +592,7 @@ class Gateway:
 
                 generador = self.stream_relay.relay(
                     alias, backend, ab_group, auth, agen, primero, t0, mensajes_originales,
-                    permiso, reserva, payload,
+                    permiso, reserva, payload, self._reserved_output_tokens(payload),
                 )
 
                 def _cerrar(b: BackendConfig = backend, p: BreakerPermit = permiso) -> None:

@@ -374,4 +374,43 @@ async def test_streaming_usage_no_finito_se_estima(app, client, clave, valor):
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
     assert fila is not None
     assert 0 < fila.tokens_in < 1000
-    assert 0 < fila.tokens_out < 1000
+    # Sin completion_tokens válido la salida se liquida a la reservada.
+    assert fila.tokens_out == app.state.gateway.settings.budget_estimate_max_tokens
+
+
+async def test_streaming_sin_completion_tokens_reserva_y_tool_calls(app, client, clave):
+    """Streaming: sin completion_tokens la salida no baja de la reservada, y
+    cada tool call (troceada en varios deltas) cuenta su enmarcado una vez."""
+    from inferagate.api.usage import TOKENS_POR_LLAMADA
+
+    usage_nulo = _chunk({}, usage={"prompt_tokens": 5, "completion_tokens": None})
+    cuerpo_texto = _chunk({"role": "assistant", "content": "Sí."}) + usage_nulo
+    n = 30
+    llamadas = b"".join(
+        _chunk({"tool_calls": [{"index": i, "id": f"call_{i}", "type": "function",
+                                "function": {"name": "f", "arguments": ""}}]})
+        + _chunk({"tool_calls": [{"index": i, "function": {"arguments": ""}}]})
+        for i in range(n)
+    )
+    cuerpo_llamadas = _chunk({"role": "assistant", "content": None}) + llamadas + usage_nulo
+    for cuerpo, extra, minimo, maximo in (
+        (cuerpo_texto, {"max_tokens": 300}, 300, 300),
+        (cuerpo_llamadas, {"max_tokens": 1}, n * TOKENS_POR_LLAMADA, 2 * n * TOKENS_POR_LLAMADA),
+    ):
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("http://backend-a.test/v1/chat/completions").mock(
+                return_value=Response(
+                    200,
+                    content=cuerpo + b"data: [DONE]\n\n",
+                    headers={"content-type": "text/event-stream"},
+                )
+            )
+            r = await client.post(
+                "/v1/chat/completions",
+                json=_peticion(**extra),
+                headers={"Authorization": f"Bearer {clave}"},
+            )
+        assert r.status_code == 200
+        with app.state.session_factory() as session:
+            fila = session.query(Usage).order_by(Usage.id.desc()).first()
+        assert minimo <= fila.tokens_out <= maximo, extra

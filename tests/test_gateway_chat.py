@@ -647,6 +647,71 @@ async def test_usage_no_finito_o_absurdo_se_estima(app, client, clave, valor):
     with app.state.session_factory() as session:
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
     assert 0 < fila.tokens_in < 1000
-    assert 0 < fila.tokens_out < 1000
+    # Sin completion_tokens válido la salida se liquida a la reservada.
+    assert fila.tokens_out == app.state.gateway.settings.budget_estimate_max_tokens
     # La respuesta al cliente sigue siendo JSON válido (sin Infinity).
     json.loads(r.text, parse_constant=lambda c: pytest.fail(f"constante {c} en la respuesta"))
+
+
+async def test_sin_completion_tokens_se_liquida_a_la_salida_reservada(app, client, clave):
+    """El razonamiento oculto no se ve en la respuesta: sin completion_tokens,
+    una respuesta visible corta se liquida a la salida reservada (max_tokens,
+    max_completion_tokens × n o el valor por defecto), no a ~1 token."""
+    cuerpo = chat_response(content="Sí.")
+    cuerpo["usage"] = {"prompt_tokens": 10, "completion_tokens": None}
+    por_defecto = app.state.gateway.settings.budget_estimate_max_tokens
+    casos = [
+        ({"max_tokens": 300}, 300),
+        ({"max_tokens": 1000, "max_completion_tokens": 200, "n": 2}, 400),
+        ({}, por_defecto),
+    ]
+    for i, (extra, esperado) in enumerate(casos):
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("http://backend-a.test/v1/chat/completions").mock(
+                return_value=Response(200, json=cuerpo)
+            )
+            peticion = _peticion(messages=[{"role": "user", "content": f"Razona {i}"}], **extra)
+            r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
+        assert r.status_code == 200
+        with app.state.session_factory() as session:
+            fila = session.query(Usage).order_by(Usage.id.desc()).first()
+        assert fila.tokens_out == esperado, extra
+    # Con completion_tokens reportado se factura lo reportado, no la reserva.
+    cuerpo["usage"] = {"prompt_tokens": 10, "completion_tokens": 2}
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=cuerpo)
+        )
+        peticion = _peticion(messages=[{"role": "user", "content": "Reportado"}], max_tokens=300)
+        r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
+    with app.state.session_factory() as session:
+        assert session.query(Usage).order_by(Usage.id.desc()).first().tokens_out == 2
+
+
+async def test_sin_completion_tokens_cuenta_enmarcado_por_tool_call(app, client, clave):
+    """Muchas tool calls vacías (sin argumentos) cuentan su id, type y un
+    enmarcado por llamada; antes solo el nombre."""
+    from inferagate.api.usage import TOKENS_POR_LLAMADA
+
+    n = 40
+    cuerpo = chat_response()
+    cuerpo["choices"][0]["message"] = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {"id": f"call_{i}", "type": "function", "function": {"name": "f", "arguments": ""}}
+            for i in range(n)
+        ],
+    }
+    cuerpo["usage"] = {"prompt_tokens": 10, "completion_tokens": None}
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=cuerpo)
+        )
+        # max_tokens=1 para que el suelo de la reserva no tape la estimación.
+        peticion = _peticion(messages=[{"role": "user", "content": "Llama"}], max_tokens=1)
+        r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
+    assert r.status_code == 200
+    with app.state.session_factory() as session:
+        fila = session.query(Usage).order_by(Usage.id.desc()).first()
+    assert fila.tokens_out >= n * TOKENS_POR_LLAMADA

@@ -99,6 +99,7 @@ class StreamRelay:
         permiso: BreakerPermit,
         reserva: Reservation,
         payload: dict[str, Any] | None = None,
+        tokens_out_reservados: int = 0,
     ):
         """Reenvía los chunks SSE tal cual, acumulando usage/telemetría.
 
@@ -107,6 +108,8 @@ class StreamRelay:
         y la señal final [DONE] para poder distinguir el truncamiento.
         La reserva se liquida con el coste real en el `finally`, también si
         el cliente aborta a mitad (CancelledError atraviesa el generador).
+        Sin ``completion_tokens`` la salida liquidada nunca baja de
+        ``tokens_out_reservados`` (el razonamiento oculto no es visible).
         """
         uso: dict[str, int] | None = None
         salida = CompletionEstimate()
@@ -168,7 +171,9 @@ class StreamRelay:
                 )
             tokens_out = reported_tokens(uso, "completion_tokens")
             if tokens_out is None:
-                tokens_out = salida.tokens(backend.model, self._estimar)
+                tokens_out = max(
+                    salida.tokens(backend.model, self._estimar), tokens_out_reservados
+                )
             coste = self.pricebook.cost_eur(backend.model, tokens_in, tokens_out)
             self.usage.observe(
                 alias,
