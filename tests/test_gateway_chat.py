@@ -715,3 +715,51 @@ async def test_sin_completion_tokens_cuenta_enmarcado_por_tool_call(app, client,
     with app.state.session_factory() as session:
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
     assert fila.tokens_out >= n * TOKENS_POR_LLAMADA
+
+
+async def test_audio_base64_nunca_por_debajo_de_la_cota(app, client, clave, monkeypatch):
+    """Un audio pequeño a bajo bitrate puede durar mucho: `input_audio` (entrada)
+    y `audio.data` (salida) cuentan al menos IG_BUDGET_ESTIMATE_AUDIO_TOKENS."""
+    import base64
+
+    monkeypatch.setattr(app.state.gateway.settings, "budget_estimate_audio_tokens", 3000)
+    corto = base64.b64encode(b"\x00" * 2_000).decode()  # 10 tokens por bytes
+    # Entrada: input_audio.
+    nulo = chat_response()
+    nulo["usage"] = {"prompt_tokens": None, "completion_tokens": 3}
+    mensajes = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Transcribe"},
+                {"type": "input_audio", "input_audio": {"data": corto, "format": "mp3"}},
+            ],
+        }
+    ]
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=nulo)
+        )
+        r = await client.post(
+            "/v1/chat/completions", json=_peticion(messages=mensajes), headers=_headers(clave)
+        )
+    assert r.status_code == 200
+    with app.state.session_factory() as session:
+        fila = session.query(Usage).order_by(Usage.id.desc()).first()
+    assert 3000 <= fila.tokens_in <= 3000 + 60
+    # Salida: audio.data sin transcripción.
+    cuerpo = chat_response()
+    cuerpo["choices"][0]["message"] = {
+        "role": "assistant", "content": None, "audio": {"id": "a", "data": corto},
+    }
+    cuerpo["usage"] = {"prompt_tokens": 10, "completion_tokens": None}
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=cuerpo)
+        )
+        peticion = _peticion(messages=[{"role": "user", "content": "Habla"}], max_tokens=1)
+        r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
+    assert r.status_code == 200
+    with app.state.session_factory() as session:
+        fila = session.query(Usage).order_by(Usage.id.desc()).first()
+    assert fila.tokens_out == 3000

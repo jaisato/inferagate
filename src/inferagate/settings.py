@@ -75,6 +75,11 @@ class Settings(BaseSettings):
     # mínimo de un `file_data` en línea (sus bytes no acotan el texto extraído
     # de un PDF comprimido). Heurística de cota superior: súbela si hace falta.
     budget_estimate_file_ref_tokens: int = 8000
+    # Cota inferior de tokens por audio en base64 (`input_audio`, audio de
+    # salida o del historial) sin usage del backend: sus bytes no acotan la
+    # duración (bitrate desconocido). Heurística de cota superior: súbela si
+    # se envían audios largos.
+    budget_estimate_audio_tokens: int = 8000
 
     # --- Telemetría / privacidad ---
     log_prompts: bool = False  # privacy by default: nunca contenido salvo debug explícito

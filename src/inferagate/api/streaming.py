@@ -20,8 +20,9 @@ from sse_starlette.sse import EventSourceResponse
 
 from inferagate.api.execution import BackendExecutor
 from inferagate.api.usage import (
-    TOKENS_FICHERO_REF,
+    COTAS_POR_DEFECTO,
     CompletionEstimate,
+    Cotas,
     UsageRecorder,
     estimate_prompt_tokens,
     reported_tokens,
@@ -63,13 +64,11 @@ class StreamRelay:
         usage: UsageRecorder,
         pricebook,
         estimador: Callable[[str, str], int],
-        tokens_fichero_ref: int = TOKENS_FICHERO_REF,
     ) -> None:
         self.executor = executor
         self.usage = usage
         self.pricebook = pricebook
         self._estimar = estimador  # estimate_tokens(text, model) del gateway
-        self._tokens_fichero_ref = tokens_fichero_ref
 
     async def open(
         self, http: httpx.AsyncClient, backend: BackendConfig, payload: dict[str, Any]
@@ -100,6 +99,7 @@ class StreamRelay:
         reserva: Reservation,
         payload: dict[str, Any] | None = None,
         tokens_out_reservados: int = 0,
+        cotas: Cotas = COTAS_POR_DEFECTO,
     ):
         """Reenvía los chunks SSE tal cual, acumulando usage/telemetría.
 
@@ -112,7 +112,7 @@ class StreamRelay:
         ``tokens_out_reservados`` (el razonamiento oculto no es visible).
         """
         uso: dict[str, int] | None = None
-        salida = CompletionEstimate()
+        salida = CompletionEstimate(cotas)
         ok = True
 
         def _procesar(chunk: str) -> None:
@@ -167,7 +167,7 @@ class StreamRelay:
                     payload,
                     backend.model,
                     self._estimar,
-                    self._tokens_fichero_ref,
+                    cotas,
                 )
             tokens_out = reported_tokens(uso, "completion_tokens")
             if tokens_out is None:

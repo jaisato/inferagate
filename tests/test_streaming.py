@@ -415,3 +415,29 @@ async def test_streaming_sin_completion_tokens_reserva_y_tool_calls(app, client,
         with app.state.session_factory() as session:
             fila = session.query(Usage).order_by(Usage.id.desc()).first()
         assert minimo <= fila.tokens_out <= maximo, extra
+
+
+async def test_streaming_audio_base64_nunca_por_debajo_de_la_cota(app, client, clave, monkeypatch):
+    """`delta.audio.data` corto: la salida cuenta al menos la cota de audio."""
+    import base64
+
+    monkeypatch.setattr(app.state.gateway.settings, "budget_estimate_audio_tokens", 3000)
+    corto = base64.b64encode(b"\x00" * 2_000).decode()
+    cuerpo = (
+        _chunk({"role": "assistant", "content": None, "audio": {"id": "a", "data": corto}})
+        + _chunk({}, usage={"prompt_tokens": 5, "completion_tokens": None})
+        + b"data: [DONE]\n\n"
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, content=cuerpo, headers={"content-type": "text/event-stream"})
+        )
+        r = await client.post(
+            "/v1/chat/completions",
+            json=_peticion(max_tokens=1),
+            headers={"Authorization": f"Bearer {clave}"},
+        )
+    assert r.status_code == 200
+    with app.state.session_factory() as session:
+        fila = session.query(Usage).order_by(Usage.id.desc()).first()
+    assert fila.tokens_out == 3000

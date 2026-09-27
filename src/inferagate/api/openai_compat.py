@@ -28,6 +28,7 @@ from inferagate.api.execution import BackendExecutor
 from inferagate.api.streaming import GuardedStreamResponse, StreamRelay
 from inferagate.api.usage import (
     CompletionEstimate,
+    Cotas,
     UsageRecorder,
     estimate_prompt_tokens,
     reported_tokens,
@@ -230,7 +231,6 @@ class Gateway:
             self.usage,
             pricebook,
             estimate_tokens,
-            settings.budget_estimate_file_ref_tokens,
         )
 
     # ------------------------------------------------------------------ utils
@@ -263,10 +263,17 @@ class Gateway:
             payload,
             chain[0].model,
             estimate_tokens,
-            self.settings.budget_estimate_file_ref_tokens,
+            self._cotas(),
         )
         tokens_out = self._reserved_output_tokens(payload)
         return max(self.pricebook.cost_eur(b.model, tokens_in, tokens_out) for b in chain)
+
+    def _cotas(self) -> Cotas:
+        """Cotas de ficheros y audio configuradas (leídas en cada petición)."""
+        return Cotas(
+            fichero=self.settings.budget_estimate_file_ref_tokens,
+            audio=self.settings.budget_estimate_audio_tokens,
+        )
 
     def _reserved_output_tokens(self, payload: dict[str, Any]) -> int:
         """Tokens de salida reservados: max_completion_tokens (o max_tokens, o
@@ -446,11 +453,11 @@ class Gateway:
                     payload,
                     backend.model,
                     estimate_tokens,
-                    self.settings.budget_estimate_file_ref_tokens,
+                    self._cotas(),
                 )
             tokens_out = reported_tokens(uso, "completion_tokens")
             if tokens_out is None:
-                salida = CompletionEstimate()
+                salida = CompletionEstimate(self._cotas())
                 elecciones = data.get("choices") or [] if isinstance(data, dict) else []
                 for posicion, c in enumerate(elecciones):
                     if isinstance(c, dict):
@@ -593,6 +600,7 @@ class Gateway:
                 generador = self.stream_relay.relay(
                     alias, backend, ab_group, auth, agen, primero, t0, mensajes_originales,
                     permiso, reserva, payload, self._reserved_output_tokens(payload),
+                    self._cotas(),
                 )
 
                 def _cerrar(b: BackendConfig = backend, p: BreakerPermit = permiso) -> None:

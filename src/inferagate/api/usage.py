@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from anyio import to_thread
@@ -88,6 +89,23 @@ TOKENS_IMAGEN_HIGH = 85 + 170 * 8
 # desconocido), la cota.
 FICHERO_BYTES_POR_TOKEN = 4
 TOKENS_FICHERO_REF = 8000
+# Audio (`input_audio`, `audio.data` de salida o del historial): los bytes de
+# transporte tampoco acotan los tokens (un audio a bajo bitrate dura mucho más
+# de lo que ocupa), así que cuenta max(cota por bytes, esta cota), también
+# heurística y configurable (IG_BUDGET_ESTIMATE_AUDIO_TOKENS; súbela si se
+# envían audios largos).
+TOKENS_AUDIO_REF = 8000
+
+
+@dataclass(frozen=True)
+class Cotas:
+    """Cotas conservadoras configurables para contenido de tamaño desconocido."""
+
+    fichero: int = TOKENS_FICHERO_REF
+    audio: int = TOKENS_AUDIO_REF
+
+
+COTAS_POR_DEFECTO = Cotas()
 # Audio/binarios: cota conservadora de ~200 bytes por token (≈20 tokens/s a
 # 32 kbps; con PCM sobreestima, nunca factura 0).
 AUDIO_BYTES_POR_TOKEN = 200
@@ -103,6 +121,11 @@ def _base64_de(valor: str) -> str:
     return valor.split(",", 1)[1] if valor.startswith("data:") and "," in valor else valor
 
 
+def _tokens_audio(caracteres_base64: int, cota: int) -> int:
+    """Audio en base64: nunca por debajo de la cota (bitrate desconocido)."""
+    return max(cota, _tokens_por_bytes(caracteres_base64))
+
+
 def _parte_fichero(parte: dict[str, Any], tokens_ref: int) -> int:
     fichero = parte.get("file")
     if not isinstance(fichero, dict):
@@ -114,11 +137,11 @@ def _parte_fichero(parte: dict[str, Any], tokens_ref: int) -> int:
     return tokens_ref  # referencia opaca (file_id): tamaño desconocido
 
 
-def _parte_no_textual(parte: dict[str, Any], tokens_fichero_ref: int) -> int:
+def _parte_no_textual(parte: dict[str, Any], cotas: Cotas) -> int:
     """Tokens fijos/por bytes de una parte de contenido que no es texto."""
     tipo = parte.get("type")
     if tipo == "file":
-        return _parte_fichero(parte, tokens_fichero_ref)
+        return _parte_fichero(parte, cotas.fichero)
     if tipo == "image_url":
         imagen = parte.get("image_url")
         detalle = imagen.get("detail") if isinstance(imagen, dict) else None
@@ -126,7 +149,7 @@ def _parte_no_textual(parte: dict[str, Any], tokens_fichero_ref: int) -> int:
     if tipo == "input_audio":
         audio = parte.get("input_audio")
         datos = audio.get("data") if isinstance(audio, dict) else None
-        return _tokens_por_bytes(len(datos)) if isinstance(datos, str) else 1
+        return _tokens_audio(len(datos) if isinstance(datos, str) else 0, cotas.audio)
     # Otros tipos: por bytes de su carga serializada.
     carga = parte.get(tipo) if isinstance(tipo, str) else None
     return _tokens_por_bytes(len(_texto(parte if carga is None else carga)))
@@ -138,7 +161,7 @@ _TIPOS_BINARIOS = frozenset({"image_url", "input_audio", "file"})
 _CAMPOS_TEXTO_PARTE = ("text", "refusal", "transcript")
 
 
-def _contenido(valor: Any, tokens_fichero_ref: int) -> tuple[str, int]:
+def _contenido(valor: Any, cotas: Cotas) -> tuple[str, int]:
     """(texto a tokenizar, tokens fijos) de un ``content`` str o lista de partes."""
     if not isinstance(valor, list):
         return _texto(valor), 0
@@ -148,7 +171,7 @@ def _contenido(valor: Any, tokens_fichero_ref: int) -> tuple[str, int]:
         if isinstance(parte, str):
             textos.append(parte)
         elif isinstance(parte, dict) and parte.get("type") in _TIPOS_BINARIOS:
-            fijos += _parte_no_textual(parte, tokens_fichero_ref)
+            fijos += _parte_no_textual(parte, cotas)
         elif isinstance(parte, dict):
             # `text`, `refusal` u otras partes con texto: se tokeniza; solo
             # lo que no trae texto alguno va a la estimación por bytes.
@@ -160,14 +183,14 @@ def _contenido(valor: Any, tokens_fichero_ref: int) -> tuple[str, int]:
             if con_texto or parte.get("type") == "text":
                 textos.extend(con_texto)
             else:
-                fijos += _parte_no_textual(parte, tokens_fichero_ref)
+                fijos += _parte_no_textual(parte, cotas)
         else:
             textos.append(_texto(parte))
     return " ".join(t for t in textos if t), fijos
 
 
 def _prompt(
-    mensajes: Any, payload: dict[str, Any] | None, tokens_fichero_ref: int
+    mensajes: Any, payload: dict[str, Any] | None, cotas: Cotas
 ) -> tuple[str, int]:
     """Entrada facturable cuando no hay ``prompt_tokens``: (texto, tokens fijos).
 
@@ -189,7 +212,7 @@ def _prompt(
             "role", "content", "name", "tool_call_id", "tool_calls", "function_call", "refusal",
         ):
             if campo == "content":
-                texto, extra = _contenido(m.get(campo), tokens_fichero_ref)
+                texto, extra = _contenido(m.get(campo), cotas)
                 fijos += extra
             else:
                 texto = _texto(m.get(campo))
@@ -203,7 +226,7 @@ def _prompt(
             if isinstance(audio.get("transcript"), str) and audio["transcript"]:
                 partes.append(audio["transcript"])
             if isinstance(audio.get("data"), str) and audio["data"]:
-                fijos += _tokens_por_bytes(len(audio["data"]))
+                fijos += _tokens_audio(len(audio["data"]), cotas.audio)
             if isinstance(audio.get("id"), str):
                 partes.append(audio["id"])
         elif audio is not None:
@@ -228,15 +251,15 @@ def estimate_prompt_tokens(
     payload: dict[str, Any] | None,
     model: str,
     estimador: Callable[[str, str], int],
-    tokens_fichero_ref: int = TOKENS_FICHERO_REF,
+    cotas: Cotas = COTAS_POR_DEFECTO,
 ) -> int:
     """Tokens de entrada estimados de un chat: texto facturable + enmarcado.
 
     Una sola fórmula para la reserva de presupuesto y para la liquidación sin
-    ``prompt_tokens`` (no streaming y streaming). ``tokens_fichero_ref`` es lo
-    que cuenta cada fichero referenciado solo por ``file_id``.
+    ``prompt_tokens`` (no streaming y streaming). ``cotas`` son los mínimos
+    configurables de ficheros y audio.
     """
-    texto, fijos = _prompt(mensajes, payload, tokens_fichero_ref)
+    texto, fijos = _prompt(mensajes, payload, cotas)
     n = sum(1 for m in mensajes or [] if isinstance(m, dict))
     contenido = estimador(texto, model) if texto else 0
     return contenido + fijos + n * TOKENS_POR_MENSAJE + TOKENS_CEBADO_RESPUESTA
@@ -329,13 +352,15 @@ class CompletionEstimate:
     El texto se estima con el tokenizador, más ``TOKENS_POR_LLAMADA`` por cada
     tool call distinta (o ``function_call``). El audio de cada elección cuenta
     como el máximo entre su transcripción tokenizada y la cota por bytes de
-    ``audio.data``: son la misma salida en dos formas, así que no se suman,
+    ``audio.data`` (nunca por debajo de ``cotas.audio``): son la misma
+    salida en dos formas, así que no se suman,
     pero la transcripción (más corta) no debe tapar el audio, y la de una
     elección no afecta a los datos de otra.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, cotas: Cotas = COTAS_POR_DEFECTO) -> None:
         self._elecciones: dict[Any, _Eleccion] = {}
+        self._cotas = cotas
 
     def add(self, mensaje: Any, indice: Any = 0) -> None:
         if not isinstance(mensaje, dict):
@@ -371,7 +396,11 @@ class CompletionEstimate:
             total += TOKENS_POR_LLAMADA * len(eleccion.llamadas)
             transcripcion = "".join(eleccion.transcripcion)
             por_texto = estimador(transcripcion, model) if transcripcion else 0
-            por_bytes = _tokens_por_bytes(eleccion.audio_base64) if eleccion.audio_base64 else 0
+            por_bytes = (
+                _tokens_audio(eleccion.audio_base64, self._cotas.audio)
+                if eleccion.audio_base64
+                else 0
+            )
             total += max(por_texto, por_bytes)
         return total
 
