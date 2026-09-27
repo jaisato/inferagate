@@ -911,16 +911,19 @@ def _png(ancho: int, alto: int) -> str:
 
 
 async def test_imagen_por_teselas_de_su_cabecera_o_cota(app, client, clave, monkeypatch):
-    """Con data: URI legible se cuentan las teselas reales (una panorámica
-    4096×1024 son 12 → 2125, más que la antigua cota de 8); sin dimensiones
-    (URL) se usa IG_BUDGET_ESTIMATE_IMAGE_TOKENS."""
-    monkeypatch.setattr(app.state.gateway.settings, "budget_estimate_image_tokens", 3333)
+    """Con data: URI legible se cuentan sus teselas; sin dimensiones (URL) se usa
+    IG_BUDGET_ESTIMATE_IMAGE_TOKENS, por defecto el máximo de la regla (1445)."""
+    from inferagate.api.image_size import MAX_TOKENS_IMAGEN_HIGH
+
+    assert app.state.gateway.settings.budget_estimate_image_tokens == MAX_TOKENS_IMAGEN_HIGH
     nulo = chat_response()
     nulo["usage"] = {"prompt_tokens": None, "completion_tokens": 3}
     casos = [
-        ({"url": _png(4096, 1024)}, 2125),
+        ({"url": _png(4096, 1024)}, 765),
         ({"url": _png(1024, 1024)}, 765),
-        ({"url": "https://example.com/foto.png"}, 3333),
+        ({"url": _png(2048, 768)}, 1445),
+        ({"url": _png(8192, 1024)}, 765),  # 8:1: 2048×256 → 4 teselas
+        ({"url": "https://example.com/foto.png"}, MAX_TOKENS_IMAGEN_HIGH),
         ({"url": _png(4096, 1024), "detail": "low"}, 85),
     ]
     for i, (imagen, esperado) in enumerate(casos):
@@ -939,3 +942,19 @@ async def test_imagen_por_teselas_de_su_cabecera_o_cota(app, client, clave, monk
         with app.state.session_factory() as session:
             fila = session.query(Usage).order_by(Usage.id.desc()).first()
         assert esperado <= fila.tokens_in <= esperado + 40, (i, fila.tokens_in)
+    # La cota de tamaño desconocido sigue siendo configurable.
+    monkeypatch.setattr(app.state.gateway.settings, "budget_estimate_image_tokens", 3333)
+    mensajes = [{"role": "user", "content": [
+        {"type": "text", "text": "Imagen remota"},
+        {"type": "image_url", "image_url": {"url": "https://example.com/otra.png"}},
+    ]}]
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=nulo)
+        )
+        r = await client.post(
+            "/v1/chat/completions", json=_peticion(messages=mensajes), headers=_headers(clave)
+        )
+    with app.state.session_factory() as session:
+        fila = session.query(Usage).order_by(Usage.id.desc()).first()
+    assert 3333 <= fila.tokens_in <= 3333 + 40

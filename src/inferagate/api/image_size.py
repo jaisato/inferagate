@@ -96,16 +96,38 @@ def _valida(ancho: int, alto: int) -> tuple[int, int] | None:
     return (ancho, alto) if ancho > 0 and alto > 0 else None
 
 
+# Regla de teselas de OpenAI (detail high/auto).
+TESELA_PX = 512
+LADO_MAX_PX = 2048
+LADO_CORTO_PX = 768
+TOKENS_BASE = 85
+TOKENS_POR_TESELA = 170
+
+# Máximo demostrado de la regla, para imágenes de tamaño desconocido:
+# - si tras ajustar a 2048² el lado corto es ≤ 768, no se reescala: largo ≤ 2048
+#   (≤ 4 teselas) y corto ≤ 768 (≤ 2 teselas);
+# - si es > 768, se reduce a 768 y el largo solo encoge (sigue ≤ 2048).
+# En ambos casos ≤ 4 × 2 = 8 teselas, con igualdad en p. ej. 2048×768.
+MAX_TOKENS_IMAGEN_HIGH = TOKENS_BASE + TOKENS_POR_TESELA * (
+    math.ceil(LADO_MAX_PX / TESELA_PX) * math.ceil(LADO_CORTO_PX / TESELA_PX)
+)
+
+
 def image_tokens_high(ancho: int, alto: int) -> int:
     """Tokens de una imagen en detail high/auto según la regla de OpenAI.
 
-    Se ajusta dentro de 2048×2048 y después se escala para que el lado corto
-    mida 768 px; se aplica siempre (también si amplía), que es la lectura
-    conservadora de la regla. Cada tesela de 512 px cuesta 170 más 85 base.
+    Se reduce para caber en 2048×2048 y, si el lado corto sigue midiendo más
+    de 768 px, se reduce hasta 768. Ambos pasos solo reducen, como en los
+    ejemplos documentados (512×512 = 1 tesela = 255 tokens): leerlo como una
+    ampliación no tiene máximo (una imagen 8:1 daría 24 teselas y una más
+    alargada, más) y no coincide con esos ejemplos. Cada tesela de 512 px
+    cuesta 170, más 85 de base; nunca supera :data:`MAX_TOKENS_IMAGEN_HIGH`.
     """
-    escala = min(1.0, 2048 / max(ancho, alto))
+    escala = min(1.0, LADO_MAX_PX / max(ancho, alto))
     ancho_f, alto_f = ancho * escala, alto * escala
-    escala = 768 / min(ancho_f, alto_f)
-    ancho_f, alto_f = ancho_f * escala, alto_f * escala
-    teselas = math.ceil(ancho_f / 512 - 1e-9) * math.ceil(alto_f / 512 - 1e-9)
-    return 85 + 170 * teselas
+    corto = min(ancho_f, alto_f)
+    if corto > LADO_CORTO_PX:
+        escala = LADO_CORTO_PX / corto
+        ancho_f, alto_f = ancho_f * escala, alto_f * escala
+    teselas = math.ceil(ancho_f / TESELA_PX - 1e-9) * math.ceil(alto_f / TESELA_PX - 1e-9)
+    return TOKENS_BASE + TOKENS_POR_TESELA * max(1, teselas)

@@ -108,8 +108,10 @@ Otras decisiones de implementación:
   tiktoken (extra `tokens`); si no está instalado o no conoce el modelo, una
   heurística que sobreestima a propósito (por defecto un token por byte,
   `IG_BUDGET_HEURISTIC_ASCII_CHARS_PER_TOKEN=1.0`): instala `tokens` o sube
-  esa razón (p. ej. 4) para estimaciones más ajustadas. Un acierto de caché no
-  cuesta y no necesita saldo.
+  esa razón (p. ej. 4) para estimaciones más ajustadas. Las imágenes se miden
+  por teselas si llegan como data: URI legible; si no (URL, `file_id`) cuentan
+  `IG_BUDGET_ESTIMATE_IMAGE_TOKENS`, por defecto el máximo de la regla de
+  teselas (1445). Un acierto de caché no cuesta y no necesita saldo.
 - **Privacidad por defecto**: los logs JSON nunca incluyen contenido de
   prompts (flag `IG_LOG_PROMPTS` solo para depuración local).
 

@@ -11,7 +11,11 @@ from typing import Any
 
 from anyio import to_thread
 
-from inferagate.api.image_size import data_uri_dimensions, image_tokens_high
+from inferagate.api.image_size import (
+    MAX_TOKENS_IMAGEN_HIGH,
+    data_uri_dimensions,
+    image_tokens_high,
+)
 from inferagate.auth.budget import BudgetLedger, Reservation
 from inferagate.auth.middleware import AuthContext
 from inferagate.db import Usage
@@ -94,15 +98,15 @@ _CAMPOS_PROMPT = ("tools", "functions", "tool_choice", "function_call", "respons
 
 # Partes no textuales del prompt: nunca se tokeniza su base64 (una imagen en
 # data: URI de 1 MB daba cientos de miles de tokens).
-# Imágenes, regla de OpenAI: `detail: low` = 85 tokens. En high/auto se ajusta
-# a 2048×2048, luego el lado corto a 768 px, y cada tesela de 512 px cuesta 170
-# (+85). Una data: URI PNG/GIF/WebP/JPEG se mide leyendo solo su cabecera
-# (image_size.py); si no hay dimensiones (URL, file_id, formato desconocido) se
-# usa una cota configurable, IG_BUDGET_ESTIMATE_IMAGE_TOKENS: 2125 por defecto
-# (12 teselas, una panorámica 4:1 como 4096×1024). Heurística de cota
-# superior: súbela si se envían imágenes más alargadas.
+# Imágenes, regla de OpenAI: `detail: low` = 85 tokens. En high/auto se reduce
+# a 2048×2048, luego (si sigue siendo mayor) el lado corto a 768 px, y cada
+# tesela de 512 px cuesta 170 (+85). Una data: URI PNG/GIF/WebP/JPEG se mide
+# leyendo solo su cabecera (image_size.py); si no hay dimensiones (URL,
+# file_id, formato desconocido) se usa IG_BUDGET_ESTIMATE_IMAGE_TOKENS, cuyo
+# valor por defecto es el máximo demostrado de esa misma regla (8 teselas,
+# 1445): ninguna imagen, sea cual sea su proporción, cuesta más.
 TOKENS_IMAGEN_LOW = 85
-TOKENS_IMAGEN_REF = 85 + 170 * 12
+TOKENS_IMAGEN_REF = MAX_TOKENS_IMAGEN_HIGH
 # Ficheros (`file`): heurística de cota superior, no una medida. Los bytes de
 # transporte no acotan los tokens (un PDF comprimido o con imágenes extrae
 # mucho más texto del que ocupa), así que todo fichero cuenta al menos

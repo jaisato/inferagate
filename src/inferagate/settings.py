@@ -9,6 +9,8 @@ from __future__ import annotations
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from inferagate.api.image_size import MAX_TOKENS_IMAGEN_HIGH
+
 
 class Settings(BaseSettings):
     """Ajustes del gateway. Ver `.env.example` para la lista comentada."""
@@ -82,9 +84,10 @@ class Settings(BaseSettings):
     # se envían audios largos.
     budget_estimate_audio_tokens: int = 8000
     # Tokens por imagen (detail high/auto) sin usage del backend cuando no se
-    # pueden leer sus dimensiones (URL, file_id, formato desconocido). 2125 =
-    # 12 teselas, cubre hasta una panorámica 4:1. Heurística de cota superior.
-    budget_estimate_image_tokens: int = 2125
+    # pueden leer sus dimensiones (URL, file_id, formato desconocido). Por
+    # defecto, el máximo demostrado de la regla de teselas (8 teselas = 1445):
+    # ninguna proporción cuesta más. Súbelo si tu proveedor factura distinto.
+    budget_estimate_image_tokens: int = MAX_TOKENS_IMAGEN_HIGH
     # Caracteres ASCII por token de la heurística que estima tokens sin usage
     # del backend. Solo se usa si tiktoken no está instalado o no conoce el
     # modelo; sobreestima a propósito: 1.0 = un token por byte (cota segura
