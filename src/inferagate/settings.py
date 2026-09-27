@@ -56,6 +56,9 @@ class Settings(BaseSettings):
     # --- Presupuestos ---
     budget_warning_ratio: float = 0.8  # corte suave: cabecera de aviso
     default_monthly_budget_eur: float = 10.0
+    # Tokens de salida supuestos al estimar el coste de una petición que no
+    # fija max_tokens; la reserva usa esa estimación hasta conocer el uso real.
+    budget_estimate_max_tokens: int = 1024
 
     # --- Telemetría / privacidad ---
     log_prompts: bool = False  # privacy by default: nunca contenido salvo debug explícito

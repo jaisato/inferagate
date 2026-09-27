@@ -3,6 +3,8 @@
 `StreamRelay` reenvía los chunks tal cual llegan del backend, acumula el
 usage (reportado o estimado), publica la telemetría y registra el uso; si el
 backend se corta a mitad emite un chunk de error OpenAI y la señal [DONE].
+`GuardedStreamResponse` garantiza que la reserva de presupuesto se libera
+aunque el generador nunca llegue a iterarse.
 """
 
 from __future__ import annotations
@@ -14,15 +16,36 @@ from collections.abc import Callable
 from typing import Any
 
 import httpx
+from sse_starlette.sse import EventSourceResponse
 
 from inferagate.api.execution import BackendExecutor
 from inferagate.api.usage import UsageRecorder
+from inferagate.auth.budget import Reservation
 from inferagate.auth.middleware import AuthContext
 from inferagate.config import BackendConfig
 from inferagate.routing.breaker import BreakerPermit
 from inferagate.routing.providers.openai_like import BackendHTTPError, stream_chat_completions
 
 logger = logging.getLogger("inferagate.api")
+
+
+class GuardedStreamResponse(EventSourceResponse):
+    """SSE con limpieza garantizada al terminar la respuesta.
+
+    El `finally` de un generador async solo corre si el generador llegó a
+    iterarse; si el cliente se va antes de que Starlette lo arranque, nadie
+    liquidaría la reserva. `on_close` se ejecuta siempre (es idempotente).
+    """
+
+    def __init__(self, content, *, on_close: Callable[[], None], **kwargs: Any) -> None:
+        super().__init__(content, **kwargs)
+        self._on_close = on_close
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._on_close()
 
 
 class StreamRelay:
@@ -66,12 +89,15 @@ class StreamRelay:
         t0: float,
         mensajes_originales: list[dict[str, Any]],
         permiso: BreakerPermit,
+        reserva: Reservation,
     ):
         """Reenvía los chunks SSE tal cual, acumulando usage/telemetría.
 
         Nota: una vez iniciado el stream ya no hay fallback posible; si el
         backend se corta a mitad, el cliente recibe un chunk de error OpenAI
         y la señal final [DONE] para poder distinguir el truncamiento.
+        La reserva se liquida con el coste real en el `finally`, también si
+        el cliente aborta a mitad (CancelledError atraviesa el generador).
         """
         uso: dict[str, int] | None = None
         partes_out: list[str] = []
@@ -140,14 +166,18 @@ class StreamRelay:
                 tokens_out=tokens_out,
                 cost_eur=coste,
             )
-            await self.usage.record(
-                auth,
-                alias=alias,
-                backend=backend.name,
-                model=backend.model,
-                tokens_in=tokens_in,
-                tokens_out=tokens_out,
-                cost_eur=coste,
-                latency_ms=latencia * 1000.0,
-                ab_group=ab_group,
-            )
+            try:
+                await self.usage.record(
+                    auth,
+                    alias=alias,
+                    backend=backend.name,
+                    model=backend.model,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                    cost_eur=coste,
+                    latency_ms=latencia * 1000.0,
+                    ab_group=ab_group,
+                    reservation=reserva,
+                )
+            finally:
+                reserva.release()  # no-op si record() la liquidó

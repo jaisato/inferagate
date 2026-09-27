@@ -18,7 +18,8 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from inferagate import __version__
 from inferagate.api.openai_compat import Gateway
 from inferagate.api.openai_compat import router as api_router
-from inferagate.auth.middleware import AuthMiddleware, PendingSpend
+from inferagate.auth.budget import BudgetLedger
+from inferagate.auth.middleware import AuthMiddleware
 from inferagate.cache.exact import ExactCache
 from inferagate.cache.semantic import SemanticCache
 from inferagate.config import load_models_config, load_prices_config
@@ -74,8 +75,9 @@ def create_app(
         lifespan=lifespan,
     )
 
-    # Ledger compartido middleware ↔ gateway: gasto calculado pero aún no persistido.
-    pending_spend = PendingSpend()
+    # Ledger compartido middleware ↔ gateway: reservas de peticiones en vuelo y
+    # coste ya conocido pero aún no persistido.
+    budget = BudgetLedger(session_factory)
 
     gateway = Gateway(
         settings=settings,
@@ -92,12 +94,12 @@ def create_app(
         semantic_cache=SemanticCache(settings),
         http_client=client,
         session_factory=session_factory,
-        pending_spend=pending_spend,
+        budget=budget,
     )
     app.state.gateway = gateway
     app.state.settings = settings
     app.state.session_factory = session_factory
-    app.state.pending_spend = pending_spend
+    app.state.budget = budget
 
     app.include_router(api_router)
 
@@ -117,7 +119,7 @@ def create_app(
         AuthMiddleware,
         session_factory=session_factory,
         warning_ratio=settings.budget_warning_ratio,
-        pending_spend=pending_spend,
+        ledger=budget,
     )
 
     return app

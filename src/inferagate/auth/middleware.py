@@ -8,53 +8,27 @@
 Es un middleware ASGI puro (no BaseHTTPMiddleware) para no interferir con las
 respuestas SSE en streaming. El acceso a BD (síncrono) se hace en threadpool.
 
-El corte duro compara el gasto persistido más el gasto pendiente (coste ya
-calculado pero aún no escrito en BD, ver `PendingSpend`); la comprobación se
-serializa por clave para cerrar la ventana TOCTOU entre check y registro.
+El corte duro compara el gasto persistido más el gasto en vuelo (reservas y
+coste aún no escrito en BD, ver `BudgetLedger`), leídos bajo el candado de la
+clave. La lectura viaja en `AuthContext.budget_snapshot` para que el gateway
+reserve el coste estimado de la petición sin releer la BD si nada cambió.
 """
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
 
 from anyio import to_thread
 
-from inferagate.db import ApiKey, monthly_spend_eur
+from inferagate.auth.budget import BudgetLedger, BudgetSnapshot
+from inferagate.db import ApiKey
+from inferagate.telemetry import metrics
 
 logger = logging.getLogger("inferagate.auth")
 
 _RUTAS_PROTEGIDAS = ("/v1/",)
-
-
-class PendingSpend:
-    """Gasto por clave ya calculado pero aún no persistido en la tabla usage.
-
-    El gateway lo apunta en cuanto conoce el coste de una petición y lo retira
-    tras confirmar la fila en BD. Solo se muta desde el event loop.
-    """
-
-    def __init__(self) -> None:
-        self._por_clave: dict[int, float] = {}
-
-    def add(self, key_id: int, cost_eur: float) -> None:
-        if cost_eur <= 0.0:
-            return
-        self._por_clave[key_id] = self._por_clave.get(key_id, 0.0) + cost_eur
-
-    def discard(self, key_id: int, cost_eur: float) -> None:
-        if cost_eur <= 0.0:
-            return
-        restante = self._por_clave.get(key_id, 0.0) - cost_eur
-        if restante <= 1e-12:
-            self._por_clave.pop(key_id, None)
-        else:
-            self._por_clave[key_id] = restante
-
-    def get(self, key_id: int) -> float:
-        return self._por_clave.get(key_id, 0.0)
 
 
 def hash_key(clave: str) -> str:
@@ -71,16 +45,33 @@ def _error_openai(mensaje: str, tipo: str, codigo: str) -> bytes:
 class AuthContext:
     """Datos de la clave autenticada que viajan en scope['state']."""
 
-    __slots__ = ("key_id", "name", "pii_mode", "injection_mode", "budget_ratio")
+    __slots__ = (
+        "key_id",
+        "name",
+        "pii_mode",
+        "injection_mode",
+        "budget_ratio",
+        "budget_eur",
+        "budget_snapshot",
+    )
 
     def __init__(
-        self, key_id: int, name: str, pii_mode: str, injection_mode: str, budget_ratio: float
+        self,
+        key_id: int,
+        name: str,
+        pii_mode: str,
+        injection_mode: str,
+        budget_ratio: float,
+        budget_eur: float = 0.0,
+        budget_snapshot: BudgetSnapshot | None = None,
     ) -> None:
         self.key_id = key_id
         self.name = name
         self.pii_mode = pii_mode
         self.injection_mode = injection_mode
         self.budget_ratio = budget_ratio  # gasto_mes / presupuesto (0.0 si sin límite)
+        self.budget_eur = budget_eur  # presupuesto mensual (<= 0: sin límite)
+        self.budget_snapshot = budget_snapshot  # lectura del gasto en la admisión
 
     @property
     def cache_scope(self) -> str:
@@ -96,15 +87,12 @@ class AuthMiddleware:
         app,
         session_factory,
         warning_ratio: float = 0.8,
-        pending_spend: PendingSpend | None = None,
+        ledger: BudgetLedger | None = None,
     ) -> None:
         self.app = app
         self.session_factory = session_factory
         self.warning_ratio = warning_ratio
-        self.pending_spend = pending_spend if pending_spend is not None else PendingSpend()
-        # Candados por key_id: solo las claves válidas reservan memoria (dict
-        # acotado por el número real de claves; un token inválido no crea nada).
-        self._locks: dict[int, asyncio.Lock] = {}
+        self.ledger = ledger if ledger is not None else BudgetLedger(session_factory)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or not scope["path"].startswith(_RUTAS_PROTEGIDAS):
@@ -133,17 +121,17 @@ class AuthMiddleware:
             )
         ctx, presupuesto = cargada
 
-        # Paso 2, bajo candado por key_id: gasto persistido + pendiente leídos
+        # Paso 2, bajo candado por key_id: gasto persistido + en vuelo leídos
         # de forma consistente frente a otras peticiones de la misma clave.
-        lock = self._locks.setdefault(ctx.key_id, asyncio.Lock())
-        async with lock:
-            gasto = await to_thread.run_sync(self._gasto_mensual, ctx.key_id)
-            gasto_total = gasto + self.pending_spend.get(ctx.key_id)
-            ctx.budget_ratio = (gasto_total / presupuesto) if presupuesto > 0 else 0.0
-            agotado = presupuesto > 0 and gasto_total >= presupuesto
+        lectura = await self.ledger.snapshot(ctx.key_id)
+        ctx.budget_eur = presupuesto
+        ctx.budget_snapshot = lectura
+        ctx.budget_ratio = (lectura.total_eur / presupuesto) if presupuesto > 0 else 0.0
+        agotado = presupuesto > 0 and lectura.total_eur >= presupuesto
 
         if agotado:
             logger.warning("presupuesto mensual agotado", extra={"key": ctx.name})
+            metrics.BUDGET_REJECTIONS.labels(reason="exhausted").inc()
             return await self._responder(
                 send, 429, _error_openai(
                     "Presupuesto mensual agotado para esta API key.",
@@ -183,11 +171,6 @@ class AuthMiddleware:
                 budget_ratio=0.0,
             )
             return ctx, registro.monthly_budget_eur or 0.0
-
-    def _gasto_mensual(self, key_id: int) -> float:
-        """Gasto persistido del mes en curso; se llama bajo el candado de la clave."""
-        with self.session_factory() as session:
-            return monthly_spend_eur(session, key_id)
 
     @staticmethod
     async def _responder(send, status: int, cuerpo: bytes) -> None:

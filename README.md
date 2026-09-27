@@ -16,8 +16,10 @@ necesita delante de sus modelos:
   reintentos con backoff y **circuit breaker** por backend.
 - **Caché de dos niveles**: exacta (Redis) y semántica (fastembed + Qdrant,
   umbral 0.95) con contador de **euros ahorrados**.
-- **Cuotas por API key**: presupuesto mensual en €, aviso al 80 % (cabecera) y
-  corte duro al 100 % (HTTP 429), con registro de uso por petición.
+- **Cuotas por API key**: presupuesto mensual en €, aviso al 80 % (cabecera),
+  corte duro al 100 % (HTTP 429) y **reserva del coste estimado** antes de
+  llamar al backend, de modo que N peticiones simultáneas no pueden gastar
+  más que el saldo; registro de uso por petición.
 - **Guardarraíles** al prompt entrante: PII española (DNI/NIE, IBAN, email,
   teléfono) con modos off/mask/block por clave, y detección heurística de
   prompt injection (off/log/block).
@@ -49,9 +51,9 @@ flowchart LR
 ## Arquitectura y decisiones
 
 El flujo de una petición es: **auth (Bearer + presupuesto) → guardarraíles
-(PII/injection) → caché (exacta → semántica) → router (alias → cadena de
-backends, con A/B opcional) → passthrough httpx → telemetría + registro de
-uso**. En streaming, los chunks SSE del backend se reenvían tal cual y el TTFT
+(PII/injection) → caché (exacta → semántica) → reserva de presupuesto →
+router (alias → cadena de backends, con A/B opcional) → passthrough httpx →
+telemetría + registro de uso (liquida la reserva con el coste real)**. En streaming, los chunks SSE del backend se reenvían tal cual y el TTFT
 se mide en el gateway.
 
 Las tres decisiones estructurales están documentadas como ADRs:
@@ -77,6 +79,14 @@ Otras decisiones de implementación:
   caché compartida; a cambio, dos claves con el mismo prompt no comparten
   aciertos. Las entradas previas a este aislamiento no se sirven nunca: Redis
   las expira por TTL y la colección de Qdrant puede borrarse para liberar sitio.
+- **Presupuesto con reserva**: el middleware corta al 100 % del gasto
+  (persistido + en vuelo); además, antes de llamar al backend el gateway
+  reserva el coste estimado de la petición (tokens de entrada reales ×
+  `max_tokens` de salida, o `IG_BUDGET_ESTIMATE_MAX_TOKENS` si no se indica,
+  al precio del backend más caro de la cadena) bajo el candado de la clave.
+  Si la estimación no cabe responde `429 budget_insufficient` sin gastar; al
+  terminar (también en streaming y si el cliente aborta) la reserva se
+  liquida con el uso real. Un acierto de caché no cuesta y no necesita saldo.
 - **Privacidad por defecto**: los logs JSON nunca incluyen contenido de
   prompts (flag `IG_LOG_PROMPTS` solo para depuración local).
 
@@ -384,6 +394,7 @@ inferagate/
 │   ├── db.py                     # SQLAlchemy: api_keys, usage
 │   ├── api/openai_compat.py      # /v1/chat/completions (SSE), /v1/embeddings, /v1/models
 │   ├── auth/middleware.py        # Bearer + presupuesto (aviso 80 %, 429 al 100 %)
+│   ├── auth/budget.py            # ledger: reserva del coste estimado y liquidación
 │   ├── routing/
 │   │   ├── router.py             # alias → cadena priorizada
 │   │   ├── breaker.py            # circuit breaker closed/open/half-open

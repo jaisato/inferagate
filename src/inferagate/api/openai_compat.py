@@ -5,8 +5,9 @@ Passthrough fiel del contrato OpenAI: el gateway solo reescribe `model`
 `X-InferaGate-*`. El resto del payload y de la respuesta viaja sin tocar.
 
 El Gateway orquesta; la mecánica vive en componentes propios:
-`BackendExecutor` (breaker + reintentos), `UsageRecorder` (métricas + ledger
-pendiente + fila usage) y `StreamRelay` (reenvío SSE con contabilidad).
+`BackendExecutor` (breaker + reintentos), `UsageRecorder` (métricas +
+liquidación + fila usage), `BudgetLedger` (reserva del coste estimado antes
+de llamar al backend) y `StreamRelay` (reenvío SSE con contabilidad).
 """
 
 from __future__ import annotations
@@ -21,12 +22,12 @@ import httpx
 from anyio import to_thread
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
-from sse_starlette.sse import EventSourceResponse
 
 from inferagate.api.execution import BackendExecutor
-from inferagate.api.streaming import StreamRelay
+from inferagate.api.streaming import GuardedStreamResponse, StreamRelay
 from inferagate.api.usage import UsageRecorder
-from inferagate.auth.middleware import AuthContext, PendingSpend
+from inferagate.auth.budget import BudgetExceeded, BudgetLedger, Reservation
+from inferagate.auth.middleware import AuthContext
 from inferagate.cache.exact import build_key, should_cache
 from inferagate.config import BackendConfig
 from inferagate.guardrails import GuardrailBlocked
@@ -50,6 +51,31 @@ def _error(status: int, mensaje: str, tipo: str, codigo: str) -> JSONResponse:
     return JSONResponse(
         {"error": {"message": mensaje, "type": tipo, "code": codigo}}, status_code=status
     )
+
+
+def _budget_error(auth: AuthContext, exc: BudgetExceeded) -> JSONResponse:
+    """La estimación no cabe en el saldo: 429 insufficient_quota (como OpenAI)."""
+    logger.warning(
+        "reserva de presupuesto rechazada",
+        extra={"key": auth.name, "estimate_eur": exc.estimate_eur, "spent_eur": exc.spent_eur},
+    )
+    metrics.BUDGET_REJECTIONS.labels(reason="insufficient").inc()
+    return _error(
+        429,
+        f"Presupuesto mensual insuficiente: la petición podría costar hasta "
+        f"{exc.estimate_eur:.4f} € y quedan {exc.remaining_eur:.4f} €.",
+        "insufficient_quota",
+        "budget_insufficient",
+    )
+
+
+def _entero(valor: Any, defecto: int) -> int:
+    """Entero positivo del payload o el valor por defecto (nunca lanza)."""
+    try:
+        n = int(valor)
+    except (TypeError, ValueError):
+        return defecto
+    return n if n > 0 else defecto
 
 
 # Cache de encoders tiktoken por modelo; None = tiktoken ausente o modelo
@@ -91,7 +117,7 @@ def estimate_tokens(text: str, model: str) -> int:
 
 
 class Gateway:
-    """Orquesta guardarraíles → caché → enrutado → telemetría → registro de uso."""
+    """Orquesta guardarraíles → caché → reserva → enrutado → telemetría → uso."""
 
     def __init__(
         self,
@@ -103,7 +129,7 @@ class Gateway:
         semantic_cache,
         http_client: httpx.AsyncClient,
         session_factory,
-        pending_spend: PendingSpend | None = None,
+        budget: BudgetLedger | None = None,
     ) -> None:
         self.settings = settings
         self.router = model_router
@@ -113,8 +139,8 @@ class Gateway:
         self.semantic_cache = semantic_cache
         self.http = http_client
         self.session_factory = session_factory
-        self.pending_spend = pending_spend if pending_spend is not None else PendingSpend()
-        self.usage = UsageRecorder(session_factory, self.pending_spend)
+        self.budget = budget if budget is not None else BudgetLedger(session_factory)
+        self.usage = UsageRecorder(session_factory, self.budget)
         self.executor = BackendExecutor(
             breakers, settings.retry_max_attempts, settings.retry_backoff_base
         )
@@ -137,6 +163,36 @@ class Gateway:
         mensajes, _ = apply_pii(mensajes, auth.pii_mode)
         apply_injection(mensajes, auth.injection_mode, self.settings.injection_block_threshold)
         return {**payload, "messages": mensajes}
+
+    # ------------------------------------------------------------ presupuesto
+
+    def _estimate_cost(
+        self, chain: list[BackendConfig], texto_entrada: str, tokens_out: int
+    ) -> float:
+        """Cota superior del coste: el backend más caro de la cadena de fallback."""
+        tokens_in = estimate_tokens(texto_entrada, chain[0].model)
+        return max(self.pricebook.cost_eur(b.model, tokens_in, tokens_out) for b in chain)
+
+    def _estimate_chat(
+        self, chain: list[BackendConfig], payload: dict[str, Any], mensajes: list[dict[str, Any]]
+    ) -> float:
+        """Coste estimado de un chat: tokens de entrada reales × max_tokens de salida."""
+        texto = " ".join(str(m.get("content", "")) for m in mensajes if isinstance(m, dict))
+        limite = payload.get("max_completion_tokens")
+        if limite is None:
+            limite = payload.get("max_tokens")
+        tokens_out = _entero(limite, self.settings.budget_estimate_max_tokens)
+        return self._estimate_cost(chain, texto, tokens_out * _entero(payload.get("n"), 1))
+
+    def _estimate_embed(self, chain: list[BackendConfig], entrada: Any) -> float:
+        textos = entrada if isinstance(entrada, list) else [entrada]
+        texto = " ".join(str(t) for t in textos)
+        return self._estimate_cost(chain, texto, 0)
+
+    async def _reservar(self, auth: AuthContext, estimacion: float) -> Reservation:
+        return await self.budget.reserve(
+            auth.key_id, auth.budget_eur, estimacion, auth.budget_snapshot
+        )
 
     # ------------------------------------------------------------- chat (core)
 
@@ -163,7 +219,9 @@ class Gateway:
             return await self._chat_stream(
                 alias, chain, ab_group, payload, auth, mensajes_originales
             )
-        return await self._chat_no_stream(alias, chain, ab_group, payload, auth)
+        return await self._chat_no_stream(
+            alias, chain, ab_group, payload, auth, mensajes_originales
+        )
 
     async def _cache_lookup(
         self, alias: str, chain: list[BackendConfig], payload: dict[str, Any], auth: AuthContext
@@ -210,13 +268,38 @@ class Gateway:
         ab_group: str | None,
         payload: dict[str, Any],
         auth: AuthContext,
+        mensajes_originales: list[dict[str, Any]],
     ) -> Response:
         cacheable = should_cache(payload, self.settings)
         if cacheable:
+            # Un acierto no cuesta nada: se sirve sin consumir saldo reservable.
             en_cache = await self._cache_lookup(alias, chain, payload, auth)
             if en_cache is not None:
                 return en_cache
 
+        try:
+            reserva = await self._reservar(
+                auth, self._estimate_chat(chain, payload, mensajes_originales)
+            )
+        except BudgetExceeded as exc:
+            return _budget_error(auth, exc)
+        try:
+            return await self._chat_backends(
+                alias, chain, ab_group, payload, auth, cacheable, reserva
+            )
+        finally:
+            reserva.release()  # no-op si se liquidó con el coste real
+
+    async def _chat_backends(
+        self,
+        alias: str,
+        chain: list[BackendConfig],
+        ab_group: str | None,
+        payload: dict[str, Any],
+        auth: AuthContext,
+        cacheable: bool,
+        reserva: Reservation,
+    ) -> Response:
         intentado = False
         for backend in chain:
             permiso = self.executor.permit(backend)
@@ -273,6 +356,7 @@ class Gateway:
                 cost_eur=coste,
                 latency_ms=latencia * 1000.0,
                 ab_group=ab_group,
+                reservation=reserva,
             )
 
             if cacheable:
@@ -324,6 +408,34 @@ class Gateway:
         auth: AuthContext,
         mensajes_originales: list[dict[str, Any]],
     ) -> Response:
+        try:
+            reserva = await self._reservar(
+                auth, self._estimate_chat(chain, payload, mensajes_originales)
+            )
+        except BudgetExceeded as exc:
+            return _budget_error(auth, exc)
+        try:
+            respuesta = await self._open_stream(
+                alias, chain, ab_group, payload, auth, mensajes_originales, reserva
+            )
+        except BaseException:
+            reserva.release()
+            raise
+        if not isinstance(respuesta, GuardedStreamResponse):
+            reserva.release()  # error JSON: no hay stream que la liquide
+        return respuesta
+
+    async def _open_stream(
+        self,
+        alias: str,
+        chain: list[BackendConfig],
+        ab_group: str | None,
+        payload: dict[str, Any],
+        auth: AuthContext,
+        mensajes_originales: list[dict[str, Any]],
+        reserva: Reservation,
+    ) -> Response:
+        """Abre el stream con fallback temprano; el SSE devuelto posee la reserva."""
         t0 = time.perf_counter()
         intentado = False
         for backend in chain:
@@ -353,10 +465,12 @@ class Gateway:
             metrics.TTFT.labels(alias=alias, backend=backend.name).observe(ttft)
 
             generador = self.stream_relay.relay(
-                alias, backend, ab_group, auth, agen, primero, t0, mensajes_originales, permiso
+                alias, backend, ab_group, auth, agen, primero, t0, mensajes_originales,
+                permiso, reserva,
             )
-            return EventSourceResponse(
+            return GuardedStreamResponse(
                 generador,
+                on_close=reserva.release,
                 headers={"X-InferaGate-Backend": backend.name, "X-InferaGate-Cache": "bypass"},
             )
 
@@ -379,8 +493,9 @@ class Gateway:
     async def embed(self, payload: dict[str, Any], auth: AuthContext) -> Response:
         alias = str(payload.get("model", ""))
         self._log_prompt(alias, payload.get("input"))
+        entrada_original = payload.get("input")
         try:
-            entrada = payload.get("input")
+            entrada = entrada_original
             if auth.pii_mode != "off" and isinstance(entrada, str | list):
                 textos = [entrada] if isinstance(entrada, str) else list(entrada)
                 mensajes = [{"role": "user", "content": t} for t in textos if isinstance(t, str)]
@@ -400,6 +515,24 @@ class Gateway:
                 "model_not_found",
             )
 
+        try:
+            reserva = await self._reservar(auth, self._estimate_embed(chain, entrada_original))
+        except BudgetExceeded as exc:
+            return _budget_error(auth, exc)
+        try:
+            return await self._embed_backends(alias, chain, ab_group, payload, auth, reserva)
+        finally:
+            reserva.release()
+
+    async def _embed_backends(
+        self,
+        alias: str,
+        chain: list[BackendConfig],
+        ab_group: str | None,
+        payload: dict[str, Any],
+        auth: AuthContext,
+        reserva: Reservation,
+    ) -> Response:
         intentado = False
         for backend in chain:
             permiso = self.executor.permit(backend)
@@ -452,6 +585,7 @@ class Gateway:
                 cost_eur=coste,
                 latency_ms=latencia * 1000.0,
                 ab_group=ab_group,
+                reservation=reserva,
             )
             return JSONResponse(data, headers={"X-InferaGate-Backend": backend.name})
 
