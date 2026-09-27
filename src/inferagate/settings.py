@@ -54,6 +54,7 @@ class Settings(BaseSettings):
     # --- Caché semántica (grupo opcional `semantic`) ---
     semantic_cache_enabled: bool = False
     semantic_cache_threshold: float = 0.95  # similitud coseno mínima
+    semantic_cache_ttl_seconds: int = 3600  # caducidad de cada entrada (purga oportunista)
     qdrant_url: str = "http://localhost:6353"
     semantic_collection: str = "inferagate_semantic_cache"
     semantic_embedding_model: str = "intfloat/multilingual-e5-small"

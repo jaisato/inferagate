@@ -88,7 +88,13 @@ Otras decisiones de implementación:
   qué preguntó otra. `/v1/*` no tiene modo sin autenticación, así que no hay
   caché compartida; a cambio, dos claves con el mismo prompt no comparten
   aciertos. Las entradas previas a este aislamiento no se sirven nunca: Redis
-  las expira por TTL y la colección de Qdrant puede borrarse para liberar sitio.
+  las expira por TTL y la purga de la caché semántica las elimina.
+- **Caché semántica acotada**: cada punto de Qdrant lleva `expires_at`
+  (`IG_SEMANTIC_CACHE_TTL_SECONDS`, 1 h por defecto) y la búsqueda filtra por
+  él; el id del punto es determinista (uuid5 de la clave canónica de la caché
+  exacta), así que repetir una petición renueva su entrada en vez de añadir
+  otra, y al escribir se purgan como mucho cada 5 min las caducadas y las
+  anteriores al TTL. La colección ya no crece sin límite.
 - **Presupuesto con reserva**: el middleware corta al 100 % del gasto
   (persistido + en vuelo); además, antes de llamar al backend el gateway
   reserva el coste estimado de la petición (tokens de entrada reales ×
@@ -432,7 +438,7 @@ inferagate/
 │   │   └── providers/openai_like.py  # passthrough httpx (stream incluido)
 │   ├── cache/
 │   │   ├── exact.py              # sha256 canónico + Redis TTL + política
-│   │   └── semantic.py           # fastembed + Qdrant (lazy, umbral 0.95)
+│   │   └── semantic.py           # fastembed + Qdrant (lazy, umbral 0.95, TTL + purga)
 │   ├── guardrails/
 │   │   ├── pii.py                # DNI/NIE (mod 23), IBAN, email, teléfono ES
 │   │   └── injection.py          # score heurístico por patrones

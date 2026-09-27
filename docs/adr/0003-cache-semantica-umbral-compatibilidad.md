@@ -56,3 +56,19 @@ opinable y difícil de auditar. El coste (menos hits) se acepta.
   tras responder y nunca bloquea el camino crítico.
 - El ahorro € acumulado se expone en `inferagate_cache_saved_eur_total`
   (el panel de Grafana "Ahorro por caché" es la cifra estrella de la demo).
+
+## Adenda 2026-09-27: caducidad e ids deterministas
+
+La primera versión insertaba un punto nuevo (uuid4) en cada escritura y nada
+caducaba, así que la colección crecía sin límite y una respuesta podía servirse
+indefinidamente. Decisión:
+
+- Cada punto lleva `expires_at` (epoch; `IG_SEMANTIC_CACHE_TTL_SECONDS`, 1 h por
+  defecto) y `lookup()` añade al filtro por ámbito la condición
+  `expires_at > ahora`, con índice numérico en el campo.
+- El id del punto es `uuid5(namespace, build_key(modelo, payload, ámbito))`, la
+  misma clave canónica de la caché exacta: repetir una petición sobrescribe (y
+  renueva) su punto en vez de duplicarlo.
+- La purga es oportunista: al escribir, como mucho cada 5 min, se borran por
+  filtro las caducadas y las entradas legadas sin `expires_at` (que ya no casan
+  con ningún lookup). No hay tarea de fondo que mantener.
