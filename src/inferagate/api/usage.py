@@ -4,6 +4,7 @@ de presupuesto y fila en la tabla usage (en threadpool, sin bloquear el loop).""
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable
 from typing import Any
 
@@ -14,21 +15,46 @@ from inferagate.auth.middleware import AuthContext
 from inferagate.db import Usage
 from inferagate.telemetry import metrics
 
+# Ninguna petición real se acerca a mil millones de tokens: por encima, el
+# valor se trata como basura del backend (y no desborda coste ni métricas).
+MAX_TOKENS_REPORTADOS = 1_000_000_000
+
 
 def reported_tokens(uso: Any, campo: str) -> int | None:
     """Tokens que el backend dice haber usado, o None si no los reporta bien.
 
-    ``usage`` ausente, ``null`` o con valores no numéricos/negativos cuenta
-    como «no reportado»: quien llama estima en ese caso. Facturar 0 dejaba
-    gratis (y fuera del presupuesto) cualquier backend que omitiera usage, y
-    un ``int(None)`` reventaba la respuesta tras haber consumido el backend.
+    ``usage`` ausente, ``null`` o con valores no numéricos, negativos, no
+    finitos (``1e400`` se parsea como ``inf`` y ``int(inf)`` lanza
+    OverflowError) o absurdamente grandes cuenta como «no reportado»: quien
+    llama estima en ese caso. Facturar 0 dejaba gratis (y fuera del
+    presupuesto) cualquier backend que omitiera usage, y un ``int(None)``
+    reventaba la respuesta tras haber consumido el backend.
     """
     if not isinstance(uso, dict):
         return None
     valor = uso.get(campo)
     if isinstance(valor, bool) or not isinstance(valor, int | float):
         return None
-    return int(valor) if valor >= 0 else None
+    if not math.isfinite(valor) or not 0 <= valor <= MAX_TOKENS_REPORTADOS:
+        return None
+    return int(valor)
+
+
+
+def sanitize_usage(data: Any) -> Any:
+    """Anula (``None``) los números no finitos de ``usage`` en una respuesta.
+
+    ``1e400`` llega como ``inf`` al parsear; reenviarlo tal cual hace fallar
+    la serialización JSON estricta de la respuesta (500 tras consumir el
+    backend) y ensuciaría la caché. Sin valor, el cliente ve «no reportado»
+    y la facturación estima, igual que :func:`reported_tokens`.
+    """
+    uso = data.get("usage") if isinstance(data, dict) else None
+    if isinstance(uso, dict):
+        for campo, valor in uso.items():
+            if isinstance(valor, float) and not math.isfinite(valor):
+                uso[campo] = None
+    return data
 
 
 def _texto(valor: Any) -> str:
@@ -106,6 +132,12 @@ def _parte_no_textual(parte: dict[str, Any], tokens_fichero_ref: int) -> int:
     return _tokens_por_bytes(len(_texto(parte if carga is None else carga)))
 
 
+# Partes de contenido con carga binaria (estimación fija o por bytes) y campos
+# de texto de las demás partes (text, refusal, ...), que se tokenizan.
+_TIPOS_BINARIOS = frozenset({"image_url", "input_audio", "file"})
+_CAMPOS_TEXTO_PARTE = ("text", "refusal", "transcript")
+
+
 def _contenido(valor: Any, tokens_fichero_ref: int) -> tuple[str, int]:
     """(texto a tokenizar, tokens fijos) de un ``content`` str o lista de partes."""
     if not isinstance(valor, list):
@@ -115,10 +147,20 @@ def _contenido(valor: Any, tokens_fichero_ref: int) -> tuple[str, int]:
     for parte in valor:
         if isinstance(parte, str):
             textos.append(parte)
-        elif isinstance(parte, dict) and parte.get("type") == "text":
-            textos.append(_texto(parte.get("text")))
-        elif isinstance(parte, dict):
+        elif isinstance(parte, dict) and parte.get("type") in _TIPOS_BINARIOS:
             fijos += _parte_no_textual(parte, tokens_fichero_ref)
+        elif isinstance(parte, dict):
+            # `text`, `refusal` u otras partes con texto: se tokeniza; solo
+            # lo que no trae texto alguno va a la estimación por bytes.
+            con_texto = [
+                parte[campo]
+                for campo in _CAMPOS_TEXTO_PARTE
+                if isinstance(parte.get(campo), str) and parte[campo]
+            ]
+            if con_texto or parte.get("type") == "text":
+                textos.extend(con_texto)
+            else:
+                fijos += _parte_no_textual(parte, tokens_fichero_ref)
         else:
             textos.append(_texto(parte))
     return " ".join(t for t in textos if t), fijos

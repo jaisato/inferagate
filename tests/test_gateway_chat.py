@@ -598,3 +598,55 @@ async def test_sin_prompt_tokens_cuenta_historial_del_asistente(app, client, cla
     base, *con_extra = filas
     for extra, tokens in zip(variantes, con_extra, strict=True):
         assert tokens >= base + len(largo) // 8, extra.keys()
+
+
+async def test_sin_prompt_tokens_partes_refusal_se_tokenizan(app, client, clave):
+    """Una parte `{"type": "refusal"}` es texto: se tokeniza, no se estima como
+    binario por bytes de su JSON."""
+    largo = "No puedo ayudar con eso, pero sí explicar el contexto. " * 20
+    nulo = chat_response()
+    nulo["usage"] = {"prompt_tokens": None, "completion_tokens": 3}
+    mensajes = [
+        {"role": "user", "content": "Pregunta"},
+        {"role": "assistant", "content": [{"type": "refusal", "refusal": largo}]},
+        {"role": "user", "content": "¿Y ahora?"},
+    ]
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=nulo)
+        )
+        r = await client.post(
+            "/v1/chat/completions", json=_peticion(messages=mensajes), headers=_headers(clave)
+        )
+    assert r.status_code == 200
+    with app.state.session_factory() as session:
+        fila = session.query(Usage).order_by(Usage.id.desc()).first()
+    # Tokenizado (4 chars/token) ≈ len/4; la estimación binaria daba ≈ len/266.
+    assert fila.tokens_in >= len(largo) // 5
+
+
+@pytest.mark.parametrize("valor", ["1e400", "-1e400", "5e12"])
+async def test_usage_no_finito_o_absurdo_se_estima(app, client, clave, valor):
+    """`1e400` se parsea como inf: int(inf) lanzaba OverflowError (500 tras
+    consumir el backend). No finitos o absurdos cuentan como no reportados."""
+    cuerpo = (
+        '{"id":"x","object":"chat.completion","created":1,"model":"model-a",'
+        '"choices":[{"index":0,"message":{"role":"assistant","content":"Hola"},'
+        f'"finish_reason":"stop"}}],"usage":{{"prompt_tokens":{valor},'
+        f'"completion_tokens":{valor}}}}}'
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(
+                200, content=cuerpo.encode(), headers={"content-type": "application/json"}
+            )
+        )
+        peticion = _peticion(messages=[{"role": "user", "content": f"Hola {valor}"}])
+        r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
+    assert r.status_code == 200
+    with app.state.session_factory() as session:
+        fila = session.query(Usage).order_by(Usage.id.desc()).first()
+    assert 0 < fila.tokens_in < 1000
+    assert 0 < fila.tokens_out < 1000
+    # La respuesta al cliente sigue siendo JSON válido (sin Infinity).
+    json.loads(r.text, parse_constant=lambda c: pytest.fail(f"constante {c} en la respuesta"))

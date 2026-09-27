@@ -351,3 +351,27 @@ async def test_streaming_audio_transcripcion_no_tapa_datos(app, client, clave):
     with app.state.session_factory() as session:
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
     assert fila.tokens_out >= 2 * (20_000 // AUDIO_BYTES_POR_TOKEN)
+
+
+@pytest.mark.parametrize("valor", [b"1e400", b"5e12"])
+async def test_streaming_usage_no_finito_se_estima(app, client, clave, valor):
+    """`1e400` → inf: int(inf) lanzaba OverflowError dentro del `finally`."""
+    chunks = SSE_CHUNKS.replace(
+        b'"usage":{"prompt_tokens":7,"completion_tokens":2,"total_tokens":9}',
+        b'"usage":{"prompt_tokens":' + valor + b',"completion_tokens":' + valor + b"}",
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, content=chunks, headers={"content-type": "text/event-stream"})
+        )
+        r = await client.post(
+            "/v1/chat/completions",
+            json=_peticion(),
+            headers={"Authorization": f"Bearer {clave}"},
+        )
+    assert r.status_code == 200
+    with app.state.session_factory() as session:
+        fila = session.query(Usage).order_by(Usage.id.desc()).first()
+    assert fila is not None
+    assert 0 < fila.tokens_in < 1000
+    assert 0 < fila.tokens_out < 1000

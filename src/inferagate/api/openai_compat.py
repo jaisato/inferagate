@@ -31,6 +31,7 @@ from inferagate.api.usage import (
     UsageRecorder,
     estimate_prompt_tokens,
     reported_tokens,
+    sanitize_usage,
 )
 from inferagate.auth.budget import BudgetExceeded, BudgetLedger, Reservation
 from inferagate.auth.middleware import AuthContext
@@ -410,7 +411,7 @@ class Gateway:
                     cuerpo = {"error": {"message": resp.text, "type": "upstream_error"}}
                 return JSONResponse(cuerpo, status_code=resp.status_code)
 
-            data = resp.json()
+            data = sanitize_usage(resp.json())
             uso = data.get("usage") if isinstance(data, dict) else None
             # Sin usage reportado se estima (como en streaming): facturar 0
             # dejaba esas peticiones gratis y fuera del presupuesto.
@@ -673,7 +674,7 @@ class Gateway:
                     cuerpo = {"error": {"message": resp.text, "type": "upstream_error"}}
                 return JSONResponse(cuerpo, status_code=resp.status_code)
 
-            data = resp.json()
+            data = sanitize_usage(resp.json())
             uso = data.get("usage") if isinstance(data, dict) else None
             tokens_in = reported_tokens(uso, "prompt_tokens")
             if tokens_in is None:
