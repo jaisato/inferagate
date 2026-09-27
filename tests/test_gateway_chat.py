@@ -625,7 +625,9 @@ async def test_sin_prompt_tokens_partes_refusal_se_tokenizan(app, client, clave)
     assert fila.tokens_in >= len(largo) // 5
 
 
-@pytest.mark.parametrize("valor", ["1e400", "-1e400", "5e12", "0.9", "12.5", "-3", "true"])
+@pytest.mark.parametrize(
+    "valor", ["1e400", "-1e400", "5e12", "0.9", "12.5", "-3", "true", pytest.param("1" + "0" * 399, id="entero_400_digitos")]
+)
 async def test_usage_no_finito_o_absurdo_se_estima(app, client, clave, valor):
     """`1e400` se parsea como inf: int(inf) lanzaba OverflowError (500 tras
     consumir el backend). No finitos o absurdos cuentan como no reportados."""
@@ -895,3 +897,6 @@ def test_reported_tokens_acepta_solo_enteros_validos():
     assert reported_tokens({"t": 0}, "t") == 0
     for malo in (0.9, 12.5, -1, -1.0, True, False, "7", None, float("inf"), float("nan")):
         assert reported_tokens({"t": malo}, "t") is None, malo
+    # Entero de 400 dígitos: math.isfinite lanzaba OverflowError.
+    assert reported_tokens({"t": 10**399}, "t") is None
+    assert reported_tokens({"t": -(10**399)}, "t") is None

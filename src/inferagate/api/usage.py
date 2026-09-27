@@ -38,16 +38,22 @@ def reported_tokens(uso: Any, campo: str) -> int | None:
     valor = uso.get(campo)
     if isinstance(valor, bool) or not isinstance(valor, int | float):
         return None
-    if not math.isfinite(valor) or not 0 <= valor <= MAX_TOKENS_REPORTADOS:
+    # Solo los float pasan por isfinite/is_integer: math.isfinite de un entero
+    # enorme (400 dígitos, válido en JSON) lanza OverflowError al convertirlo
+    # a float. La comparación de rango funciona con enteros de cualquier tamaño.
+    if isinstance(valor, float) and (not math.isfinite(valor) or not valor.is_integer()):
         return None
-    if isinstance(valor, float) and not valor.is_integer():
+    if not 0 <= valor <= MAX_TOKENS_REPORTADOS:
         return None
     return int(valor)
 
 
 
 def _anular_no_finitos(valor: Any) -> Any:
-    """Copia de ``valor`` con los float no finitos anulados, a cualquier nivel."""
+    """Copia de ``valor`` con los float no finitos anulados, a cualquier nivel.
+
+    Los enteros (aunque tengan cientos de dígitos) se dejan tal cual: nunca se
+    convierten a float y JSON los serializa sin problema."""
     if isinstance(valor, float) and not math.isfinite(valor):
         return None
     if isinstance(valor, dict):
