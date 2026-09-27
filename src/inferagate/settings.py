@@ -6,6 +6,7 @@ Los ficheros declarativos (models.yaml / prices.yaml) se referencian por ruta.
 
 from __future__ import annotations
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -84,6 +85,13 @@ class Settings(BaseSettings):
     # pueden leer sus dimensiones (URL, file_id, formato desconocido). 2125 =
     # 12 teselas, cubre hasta una panorámica 4:1. Heurística de cota superior.
     budget_estimate_image_tokens: int = 2125
+    # Caracteres ASCII por token de la heurística que estima tokens sin usage
+    # del backend. Solo se usa si tiktoken no está instalado o no conoce el
+    # modelo; sobreestima a propósito: 1.0 = un token por byte (cota segura
+    # de un BPE a nivel de byte). Instalar el extra `tokens` (tiktoken) da
+    # estimaciones ajustadas; subir la razón (p. ej. 4) también, a costa de
+    # infraestimar texto de alta entropía.
+    budget_heuristic_ascii_chars_per_token: float = Field(default=1.0, gt=0)
 
     # --- Telemetría / privacidad ---
     log_prompts: bool = False  # privacy by default: nunca contenido salvo debug explícito

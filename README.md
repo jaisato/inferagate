@@ -104,7 +104,12 @@ Otras decisiones de implementación:
   terminar (también en streaming y si el cliente aborta) la reserva se
   liquida con el uso real. Si el backend no reporta `completion_tokens`, la
   salida liquidada nunca baja de la reservada (el razonamiento oculto no es
-  visible en la respuesta). Un acierto de caché no cuesta y no necesita saldo.
+  visible en la respuesta). Sin usage del backend los tokens se estiman con
+  tiktoken (extra `tokens`); si no está instalado o no conoce el modelo, una
+  heurística que sobreestima a propósito (por defecto un token por byte,
+  `IG_BUDGET_HEURISTIC_ASCII_CHARS_PER_TOKEN=1.0`): instala `tokens` o sube
+  esa razón (p. ej. 4) para estimaciones más ajustadas. Un acierto de caché no
+  cuesta y no necesita saldo.
 - **Privacidad por defecto**: los logs JSON nunca incluyen contenido de
   prompts (flag `IG_LOG_PROMPTS` solo para depuración local).
 

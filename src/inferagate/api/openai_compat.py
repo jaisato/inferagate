@@ -162,14 +162,29 @@ def estimate_tokens(text: str, model: str) -> int:
     return heuristic_tokens(text)
 
 
-def heuristic_tokens(text: str) -> int:
-    """Estimación sin tokenizador, conservadora también fuera del ASCII.
+# Caracteres ASCII por token de la heurística (IG_BUDGET_HEURISTIC_ASCII_CHARS_PER_TOKEN).
+# El gateway la fija al arrancar; 1.0 = un token por byte, la cota segura.
+_ASCII_POR_TOKEN = 1.0
 
-    ≈4 caracteres ASCII por token; lo no ASCII (CJK, emoji, acentos...)
-    cuenta un token por byte UTF-8. Un BPE a nivel de byte nunca necesita más
-    tokens que bytes, así que es una cota superior segura: con un token por
-    carácter, un emoji de 4 bytes (que puede ocupar hasta 4 tokens) se
-    infraestimaba. ``surrogatepass`` evita que un surrogate suelto lance.
+
+def configure_heuristic(ascii_chars_per_token: float) -> None:
+    """Fija la razón caracteres ASCII/token de :func:`heuristic_tokens`."""
+    global _ASCII_POR_TOKEN
+    if not ascii_chars_per_token > 0:
+        raise ValueError("ascii_chars_per_token debe ser > 0")
+    _ASCII_POR_TOKEN = float(ascii_chars_per_token)
+
+
+def heuristic_tokens(text: str) -> int:
+    """Estimación sin tokenizador (tiktoken ausente o modelo desconocido).
+
+    Sobreestima a propósito: un BPE a nivel de byte nunca necesita más tokens
+    que bytes, así que por defecto cuenta un token por byte UTF-8. El ASCII
+    usa la razón configurable IG_BUDGET_HEURISTIC_ASCII_CHARS_PER_TOKEN (1.0 =
+    un token por carácter; ≈4 es lo típico en inglés, pero texto de alta
+    entropía como base64, hashes o código minificado lo infraestimaba). Lo no
+    ASCII (CJK, emoji...) siempre cuenta un token por byte UTF-8.
+    ``surrogatepass`` evita que un surrogate suelto lance.
     """
     ascii_ = 0
     bytes_no_ascii = 0
@@ -178,7 +193,7 @@ def heuristic_tokens(text: str) -> int:
             ascii_ += 1
         else:
             bytes_no_ascii += len(c.encode("utf-8", "surrogatepass"))
-    return max(1, -(-ascii_ // 4) + bytes_no_ascii)
+    return max(1, math.ceil(ascii_ / _ASCII_POR_TOKEN) + bytes_no_ascii)
 
 
 def _ids_de_tokens(valor: Any) -> bool:
@@ -240,6 +255,7 @@ class Gateway:
             settings.retry_backoff_base,
             settings.retry_after_max_seconds,
         )
+        configure_heuristic(settings.budget_heuristic_ascii_chars_per_token)
         self.stream_relay = StreamRelay(
             self.executor,
             self.usage,

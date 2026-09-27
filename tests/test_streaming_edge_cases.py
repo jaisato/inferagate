@@ -9,6 +9,7 @@ import sys
 import types
 
 import httpx
+import pytest
 import respx
 from httpx import Response
 
@@ -154,14 +155,15 @@ def test_tiktoken_estimation_when_available(monkeypatch):
 
     assert openai_compat.estimate_tokens("uno dos tres", "modelo-conocido") == 3
     # Modelo que tiktoken no conoce → heurística ≈4 chars/token.
-    assert openai_compat.estimate_tokens("x" * 40, "modelo-desconocido") == 10
+    # Modelo que tiktoken no conoce → heurística (por defecto 1 token/carácter ASCII).
+    assert openai_compat.estimate_tokens("x" * 40, "modelo-desconocido") == 40
 
 
 def test_estimation_fallback_without_tiktoken(monkeypatch):
     monkeypatch.setitem(sys.modules, "tiktoken", None)  # import → ImportError
     monkeypatch.setattr(openai_compat, "_ENCODERS", {})
 
-    assert openai_compat.estimate_tokens("x" * 40, "cualquier-modelo") == 10
+    assert openai_compat.estimate_tokens("x" * 40, "cualquier-modelo") == 40
     assert openai_compat.estimate_tokens("", "cualquier-modelo") == 1
 
 
@@ -192,7 +194,7 @@ def test_tiktoken_failure_falls_back_to_heuristic(monkeypatch):
     monkeypatch.setitem(sys.modules, "tiktoken", falso)
     monkeypatch.setattr(openai_compat, "_ENCODERS", {})
 
-    assert openai_compat.estimate_tokens("x" * 40, "modelo") == 10
+    assert openai_compat.estimate_tokens("x" * 40, "modelo") == 40
 
 
 def test_heuristic_is_conservative_for_non_ascii(monkeypatch):
@@ -206,6 +208,37 @@ def test_heuristic_is_conservative_for_non_ascii(monkeypatch):
     emoji = "🎉🚀😀👍" * 25  # 100 caracteres de 4 bytes
     assert openai_compat.estimate_tokens(cjk, "m") == 3 * len(cjk)
     assert openai_compat.estimate_tokens(emoji, "m") == 4 * len(emoji)
+    assert openai_compat.estimate_tokens("x" * 41, "m") == 41  # 1 token/carácter ASCII
+    assert openai_compat.estimate_tokens("abcd€", "m") == 7  # 4 (ASCII) + 3 (€)
+    assert openai_compat.estimate_tokens("a\ud800", "m") == 4  # surrogate: no lanza
+
+
+def test_heuristic_ascii_ratio_is_configurable(monkeypatch):
+    """La razón ASCII es configurable; por defecto 1.0 (un token por byte, cota
+    segura: texto de alta entropía como base64 o hashes ya no se infraestima)."""
+    monkeypatch.setitem(sys.modules, "tiktoken", None)
+    monkeypatch.setattr(openai_compat, "_ENCODERS", {})
+    monkeypatch.setattr(openai_compat, "_ASCII_POR_TOKEN", 1.0)
+
+    alta_entropia = "q8ZrT1vXk3Lm9PwA2sYd" * 10  # 200 caracteres tipo base64
+    assert openai_compat.estimate_tokens(alta_entropia, "m") == 200
+
+    openai_compat.configure_heuristic(4)
     assert openai_compat.estimate_tokens("x" * 41, "m") == 11  # ceil(41 / 4)
     assert openai_compat.estimate_tokens("abcd€", "m") == 4  # 1 (ASCII) + 3 (€)
-    assert openai_compat.estimate_tokens("a\ud800", "m") == 4  # surrogate: no lanza
+    openai_compat.configure_heuristic(2.5)
+    assert openai_compat.estimate_tokens("x" * 10, "m") == 4
+    for malo in (0, -1):
+        with pytest.raises(ValueError):
+            openai_compat.configure_heuristic(malo)
+
+
+def test_heuristic_ratio_setting_must_be_positive():
+    from pydantic import ValidationError
+
+    from inferagate.settings import Settings
+
+    assert Settings().budget_heuristic_ascii_chars_per_token == 1.0
+    assert Settings(budget_heuristic_ascii_chars_per_token=4).budget_heuristic_ascii_chars_per_token == 4
+    with pytest.raises(ValidationError):
+        Settings(budget_heuristic_ascii_chars_per_token=0)

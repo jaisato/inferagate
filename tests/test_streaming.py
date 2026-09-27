@@ -398,7 +398,8 @@ async def test_streaming_sin_completion_tokens_reserva_y_tool_calls(app, client,
     cuerpo_llamadas = _chunk({"role": "assistant", "content": None}) + llamadas + usage_nulo
     for cuerpo, extra, minimo, maximo in (
         (cuerpo_texto, {"max_tokens": 300}, 300, 300),
-        (cuerpo_llamadas, {"max_tokens": 1}, n * TOKENS_POR_LLAMADA, 2 * n * TOKENS_POR_LLAMADA),
+        # Enmarcado por llamada + id/type/nombre (≈15 caracteres por llamada).
+        (cuerpo_llamadas, {"max_tokens": 1}, n * TOKENS_POR_LLAMADA, n * (TOKENS_POR_LLAMADA + 20)),
     ):
         with respx.mock(assert_all_called=True) as mock:
             mock.post("http://backend-a.test/v1/chat/completions").mock(
