@@ -80,6 +80,10 @@ class Settings(BaseSettings):
     # duración (bitrate desconocido). Heurística de cota superior: súbela si
     # se envían audios largos.
     budget_estimate_audio_tokens: int = 8000
+    # Tokens por imagen (detail high/auto) sin usage del backend cuando no se
+    # pueden leer sus dimensiones (URL, file_id, formato desconocido). 2125 =
+    # 12 teselas, cubre hasta una panorámica 4:1. Heurística de cota superior.
+    budget_estimate_image_tokens: int = 2125
 
     # --- Telemetría / privacidad ---
     log_prompts: bool = False  # privacy by default: nunca contenido salvo debug explícito

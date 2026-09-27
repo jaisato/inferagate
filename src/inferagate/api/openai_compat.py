@@ -287,6 +287,7 @@ class Gateway:
         return Cotas(
             fichero=self.settings.budget_estimate_file_ref_tokens,
             audio=self.settings.budget_estimate_audio_tokens,
+            imagen=self.settings.budget_estimate_image_tokens,
         )
 
     def _reserved_output_tokens(self, payload: dict[str, Any]) -> int:

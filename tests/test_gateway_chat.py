@@ -457,16 +457,14 @@ async def test_sin_prompt_tokens_imagen_en_data_uri_no_tokeniza_base64(app, clie
     en data: URI daba decenas de miles de tokens; ahora cuenta una cota fija."""
     import base64
 
-    from inferagate.api.usage import TOKENS_IMAGEN_HIGH, TOKENS_IMAGEN_LOW
+    from inferagate.api.usage import TOKENS_IMAGEN_LOW
 
-    # Cota de high/auto: lado corto ≤ 768 px (2 teselas) × lado largo ≤ 2048 px
-    # (4 teselas) = 8 teselas → 85 + 170 × 8 (p. ej. 2048×768 cuesta eso).
-    assert TOKENS_IMAGEN_HIGH == 1445
-
+    # Cabecera ilegible (no es un PNG válido): high usa la cota configurable.
+    cota = app.state.gateway.settings.budget_estimate_image_tokens
     imagen = "data:image/png;base64," + base64.b64encode(b"\x89PNG" * 50_000).decode()
     nulo = chat_response()
     nulo["usage"] = {"prompt_tokens": None, "completion_tokens": 3}
-    for detalle, maximo in (("low", TOKENS_IMAGEN_LOW), ("high", TOKENS_IMAGEN_HIGH)):
+    for detalle, maximo in (("low", TOKENS_IMAGEN_LOW), ("high", cota)):
         mensajes = [
             {
                 "role": "user",
@@ -833,7 +831,7 @@ async def test_reserva_de_salida_con_audio_cubre_la_cota_de_audio(app, client, c
 async def test_referencias_opacas_cuentan_la_cota(app, client, clave, monkeypatch):
     """Referencias sin datos (audio previo por `id`, `input_file` con file_id,
     imágenes por file_id) cuentan la cota conservadora, no el texto del id."""
-    from inferagate.api.usage import TOKENS_IMAGEN_HIGH
+    from inferagate.api.usage import TOKENS_IMAGEN_REF as TOKENS_IMAGEN_HIGH
 
     monkeypatch.setattr(app.state.gateway.settings, "budget_estimate_audio_tokens", 3000)
     monkeypatch.setattr(app.state.gateway.settings, "budget_estimate_file_ref_tokens", 5000)
@@ -900,3 +898,44 @@ def test_reported_tokens_acepta_solo_enteros_validos():
     # Entero de 400 dígitos: math.isfinite lanzaba OverflowError.
     assert reported_tokens({"t": 10**399}, "t") is None
     assert reported_tokens({"t": -(10**399)}, "t") is None
+
+
+def _png(ancho: int, alto: int) -> str:
+    """data: URI con solo la cabecera de un PNG (firma + IHDR) y relleno."""
+    import base64
+    import struct
+
+    cabecera = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR"
+    cabecera += struct.pack(">II", ancho, alto) + b"\x08\x02\x00\x00\x00" + b"\x00" * 4
+    return "data:image/png;base64," + base64.b64encode(cabecera + b"\x00" * 5_000).decode()
+
+
+async def test_imagen_por_teselas_de_su_cabecera_o_cota(app, client, clave, monkeypatch):
+    """Con data: URI legible se cuentan las teselas reales (una panorámica
+    4096×1024 son 12 → 2125, más que la antigua cota de 8); sin dimensiones
+    (URL) se usa IG_BUDGET_ESTIMATE_IMAGE_TOKENS."""
+    monkeypatch.setattr(app.state.gateway.settings, "budget_estimate_image_tokens", 3333)
+    nulo = chat_response()
+    nulo["usage"] = {"prompt_tokens": None, "completion_tokens": 3}
+    casos = [
+        ({"url": _png(4096, 1024)}, 2125),
+        ({"url": _png(1024, 1024)}, 765),
+        ({"url": "https://example.com/foto.png"}, 3333),
+        ({"url": _png(4096, 1024), "detail": "low"}, 85),
+    ]
+    for i, (imagen, esperado) in enumerate(casos):
+        mensajes = [{"role": "user", "content": [
+            {"type": "text", "text": f"Imagen {i}"},
+            {"type": "image_url", "image_url": imagen},
+        ]}]
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("http://backend-a.test/v1/chat/completions").mock(
+                return_value=Response(200, json=nulo)
+            )
+            r = await client.post(
+                "/v1/chat/completions", json=_peticion(messages=mensajes), headers=_headers(clave)
+            )
+        assert r.status_code == 200
+        with app.state.session_factory() as session:
+            fila = session.query(Usage).order_by(Usage.id.desc()).first()
+        assert esperado <= fila.tokens_in <= esperado + 40, (i, fila.tokens_in)

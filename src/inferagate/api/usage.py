@@ -11,6 +11,7 @@ from typing import Any
 
 from anyio import to_thread
 
+from inferagate.api.image_size import data_uri_dimensions, image_tokens_high
 from inferagate.auth.budget import BudgetLedger, Reservation
 from inferagate.auth.middleware import AuthContext
 from inferagate.db import Usage
@@ -93,12 +94,15 @@ _CAMPOS_PROMPT = ("tools", "functions", "tool_choice", "function_call", "respons
 
 # Partes no textuales del prompt: nunca se tokeniza su base64 (una imagen en
 # data: URI de 1 MB daba cientos de miles de tokens).
-# Imágenes, regla de OpenAI: `detail: low` = 85 tokens. En high/auto la imagen
-# se ajusta a 2048×2048 y luego su lado corto a 768 px, y cada tesela de
-# 512 px cuesta 170: el lado corto (≤ 768) da como mucho 2 teselas y el largo
-# (≤ 2048) 4, así que el máximo es 2 × 4 = 8 teselas → 85 + 170 × 8 = 1445.
+# Imágenes, regla de OpenAI: `detail: low` = 85 tokens. En high/auto se ajusta
+# a 2048×2048, luego el lado corto a 768 px, y cada tesela de 512 px cuesta 170
+# (+85). Una data: URI PNG/GIF/WebP/JPEG se mide leyendo solo su cabecera
+# (image_size.py); si no hay dimensiones (URL, file_id, formato desconocido) se
+# usa una cota configurable, IG_BUDGET_ESTIMATE_IMAGE_TOKENS: 2125 por defecto
+# (12 teselas, una panorámica 4:1 como 4096×1024). Heurística de cota
+# superior: súbela si se envían imágenes más alargadas.
 TOKENS_IMAGEN_LOW = 85
-TOKENS_IMAGEN_HIGH = 85 + 170 * 8
+TOKENS_IMAGEN_REF = 85 + 170 * 12
 # Ficheros (`file`): heurística de cota superior, no una medida. Los bytes de
 # transporte no acotan los tokens (un PDF comprimido o con imágenes extrae
 # mucho más texto del que ocupa), así que todo fichero cuenta al menos
@@ -122,6 +126,7 @@ class Cotas:
 
     fichero: int = TOKENS_FICHERO_REF
     audio: int = TOKENS_AUDIO_REF
+    imagen: int = TOKENS_IMAGEN_REF
 
 
 COTAS_POR_DEFECTO = Cotas()
@@ -158,17 +163,27 @@ def _parte_fichero(parte: dict[str, Any], tokens_ref: int) -> int:
     return tokens_ref
 
 
+def _parte_imagen(parte: dict[str, Any], tipo: str, cota: int) -> int:
+    """Imagen: 85 en `detail: low`; en high/auto, por teselas si una data: URI
+    deja leer sus dimensiones, y si no (URL, file_id...) la cota configurable."""
+    imagen = parte.get(tipo)
+    fuente = imagen if isinstance(imagen, dict) else parte
+    if fuente.get("detail") == "low":
+        return TOKENS_IMAGEN_LOW
+    url = fuente.get("url", fuente.get("image_url"))
+    if isinstance(imagen, str):
+        url = imagen
+    dimensiones = data_uri_dimensions(url) if isinstance(url, str) else None
+    return image_tokens_high(*dimensiones) if dimensiones else cota
+
+
 def _parte_no_textual(parte: dict[str, Any], cotas: Cotas) -> int:
     """Tokens fijos/por bytes de una parte de contenido que no es texto."""
     tipo = parte.get("type")
     if tipo in _TIPOS_FICHERO:
         return _parte_fichero(parte, cotas.fichero)
     if tipo in _TIPOS_IMAGEN:
-        # URL, data: URI o referencia opaca (file_id): la regla de teselas no
-        # depende de cómo llega la imagen, así que la cota vale para todas.
-        imagen = parte.get(tipo)
-        detalle = (imagen if isinstance(imagen, dict) else parte).get("detail")
-        return TOKENS_IMAGEN_LOW if detalle == "low" else TOKENS_IMAGEN_HIGH
+        return _parte_imagen(parte, tipo, cotas.imagen)
     if tipo == "input_audio":
         audio = parte.get("input_audio")
         datos = audio.get("data") if isinstance(audio, dict) else None
