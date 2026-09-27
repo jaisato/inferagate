@@ -313,3 +313,41 @@ async def test_streaming_sin_usage_cuenta_audio(app, client, clave):
         with app.state.session_factory() as session:
             fila = session.query(Usage).order_by(Usage.id.desc()).first()
         assert fila.tokens_out >= minimo, deltas[0]["audio"].keys()
+
+
+async def test_streaming_audio_transcripcion_no_tapa_datos(app, client, clave):
+    """En streaming, la transcripción corta de una elección no descarta los
+    bytes de audio (de la misma ni de otra elección)."""
+    import base64
+
+    from inferagate.api.usage import AUDIO_BYTES_POR_TOKEN
+
+    datos = base64.b64encode(b"\x00" * 20_000).decode()
+
+    def _chunk_idx(indice: int, delta: dict) -> bytes:
+        cuerpo = {
+            "id": "c1", "object": "chat.completion.chunk", "model": "model-a",
+            "choices": [{"index": indice, "delta": delta}],
+        }
+        return b"data: " + json.dumps(cuerpo).encode() + b"\n\n"
+
+    cuerpo = (
+        _chunk_idx(0, {"role": "assistant", "audio": {"id": "a", "transcript": "Hola."}})
+        + _chunk_idx(0, {"audio": {"data": datos}})
+        + _chunk_idx(1, {"role": "assistant", "audio": {"id": "b", "data": datos}})
+        + _chunk({}, usage={"prompt_tokens": 5, "completion_tokens": None})
+        + b"data: [DONE]\n\n"
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, content=cuerpo, headers={"content-type": "text/event-stream"})
+        )
+        r = await client.post(
+            "/v1/chat/completions",
+            json=_peticion(),
+            headers={"Authorization": f"Bearer {clave}"},
+        )
+    assert r.status_code == 200
+    with app.state.session_factory() as session:
+        fila = session.query(Usage).order_by(Usage.id.desc()).first()
+    assert fila.tokens_out >= 2 * (20_000 // AUDIO_BYTES_POR_TOKEN)

@@ -450,3 +450,73 @@ async def test_sin_completion_tokens_cuenta_audio(app, client, clave):
         with app.state.session_factory() as session:
             fila = session.query(Usage).order_by(Usage.id.desc()).first()
         assert fila.tokens_out >= minimo, audio.keys()
+
+
+async def test_sin_prompt_tokens_imagen_en_data_uri_no_tokeniza_base64(app, client, clave):
+    """Las partes multimodales no se tokenizan como texto: una imagen de ~200 KB
+    en data: URI daba decenas de miles de tokens; ahora cuenta una cota fija."""
+    import base64
+
+    from inferagate.api.usage import TOKENS_IMAGEN_HIGH, TOKENS_IMAGEN_LOW
+
+    imagen = "data:image/png;base64," + base64.b64encode(b"\x89PNG" * 50_000).decode()
+    nulo = chat_response()
+    nulo["usage"] = {"prompt_tokens": None, "completion_tokens": 3}
+    for detalle, maximo in (("low", TOKENS_IMAGEN_LOW), ("high", TOKENS_IMAGEN_HIGH)):
+        mensajes = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": f"Describe la imagen ({detalle})"},
+                    {"type": "image_url", "image_url": {"url": imagen, "detail": detalle}},
+                ],
+            }
+        ]
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("http://backend-a.test/v1/chat/completions").mock(
+                return_value=Response(200, json=nulo)
+            )
+            r = await client.post(
+                "/v1/chat/completions", json=_peticion(messages=mensajes), headers=_headers(clave)
+            )
+        assert r.status_code == 200
+        with app.state.session_factory() as session:
+            fila = session.query(Usage).order_by(Usage.id.desc()).first()
+        assert maximo <= fila.tokens_in <= maximo + 50, detalle
+
+
+async def test_sin_completion_tokens_audio_por_eleccion_y_maximo(app, client, clave):
+    """El audio cuenta max(transcripción, bytes) por elección: una transcripción
+    corta no tapa los datos, ni la de una elección los de otra."""
+    import base64
+
+    from inferagate.api.usage import AUDIO_BYTES_POR_TOKEN
+
+    datos = base64.b64encode(b"\x00" * 40_000).decode()
+    por_bytes = 40_000 // AUDIO_BYTES_POR_TOKEN
+    variantes = [
+        # Transcripción corta + datos en la misma elección → manda la cota por bytes.
+        [{"index": 0, "message": {"role": "assistant", "content": None,
+                                  "audio": {"id": "a", "transcript": "Hola.", "data": datos}}}],
+        # Transcripción en la elección 0 y solo datos en la 1.
+        [
+            {"index": 0, "message": {"role": "assistant", "content": None,
+                                     "audio": {"id": "a", "transcript": "Hola."}}},
+            {"index": 1, "message": {"role": "assistant", "content": None,
+                                     "audio": {"id": "b", "data": datos}}},
+        ],
+    ]
+    for i, elecciones in enumerate(variantes):
+        cuerpo = chat_response()
+        cuerpo["choices"] = elecciones
+        cuerpo["usage"] = {"prompt_tokens": 10, "completion_tokens": None}
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("http://backend-a.test/v1/chat/completions").mock(
+                return_value=Response(200, json=cuerpo)
+            )
+            peticion = _peticion(messages=[{"role": "user", "content": f"Audio {i}"}])
+            r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
+        assert r.status_code == 200
+        with app.state.session_factory() as session:
+            fila = session.query(Usage).order_by(Usage.id.desc()).first()
+        assert fila.tokens_out >= por_bytes, i

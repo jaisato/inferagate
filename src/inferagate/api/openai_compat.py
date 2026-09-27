@@ -413,9 +413,10 @@ class Gateway:
             tokens_out = reported_tokens(uso, "completion_tokens")
             if tokens_out is None:
                 salida = CompletionEstimate()
-                for c in data.get("choices") or [] if isinstance(data, dict) else []:
+                elecciones = data.get("choices") or [] if isinstance(data, dict) else []
+                for posicion, c in enumerate(elecciones):
                     if isinstance(c, dict):
-                        salida.add(c.get("message"))
+                        salida.add(c.get("message"), c.get("index", posicion))
                 tokens_out = salida.tokens(backend.model, estimate_tokens)
             coste = self.pricebook.cost_eur(backend.model, tokens_in, tokens_out)
 

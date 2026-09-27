@@ -123,7 +123,7 @@ class StreamRelay:
                 # Contenido, razonamiento, fragmentos de tool calls y audio:
                 # muchas respuestas no traen `content`.
                 if isinstance(eleccion, dict):
-                    salida.add(eleccion.get("delta"))
+                    salida.add(eleccion.get("delta"), eleccion.get("index", 0))
 
         try:
             _procesar(primero)

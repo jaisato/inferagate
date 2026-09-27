@@ -45,29 +45,84 @@ def _texto(valor: Any) -> str:
 _CAMPOS_PROMPT = ("tools", "functions", "tool_choice", "function_call", "response_format")
 
 
-def prompt_text(mensajes: Any, payload: dict[str, Any] | None = None) -> str:
-    """Texto de entrada para estimar tokens cuando no hay ``prompt_tokens``.
+# Partes no textuales del prompt: nunca se tokeniza su base64 (una imagen en
+# data: URI de 1 MB daba cientos de miles de tokens). Imágenes con la regla de
+# OpenAI: 85 tokens en `detail: low`; en high/auto, cota de 85 + 170 × 6
+# teselas (512 px) = 1105. Audio y demás binarios, por bytes.
+TOKENS_IMAGEN_LOW = 85
+TOKENS_IMAGEN_HIGH = 1105
+# Audio/binarios: cota conservadora de ~200 bytes por token (≈20 tokens/s a
+# 32 kbps; con PCM sobreestima, nunca factura 0).
+AUDIO_BYTES_POR_TOKEN = 200
+
+
+def _tokens_por_bytes(caracteres_base64: int) -> int:
+    """Cota por bytes de una carga base64 de ``caracteres_base64`` caracteres."""
+    return max(1, -(-(caracteres_base64 * 3 // 4) // AUDIO_BYTES_POR_TOKEN))
+
+
+def _parte_no_textual(parte: dict[str, Any]) -> int:
+    """Tokens fijos/por bytes de una parte de contenido que no es texto."""
+    tipo = parte.get("type")
+    if tipo == "image_url":
+        imagen = parte.get("image_url")
+        detalle = imagen.get("detail") if isinstance(imagen, dict) else None
+        return TOKENS_IMAGEN_LOW if detalle == "low" else TOKENS_IMAGEN_HIGH
+    if tipo == "input_audio":
+        audio = parte.get("input_audio")
+        datos = audio.get("data") if isinstance(audio, dict) else None
+        return _tokens_por_bytes(len(datos)) if isinstance(datos, str) else 1
+    # Otros tipos (file, ...): por bytes de su carga serializada.
+    carga = parte.get(tipo) if isinstance(tipo, str) else None
+    return _tokens_por_bytes(len(_texto(parte if carga is None else carga)))
+
+
+def _contenido(valor: Any) -> tuple[str, int]:
+    """(texto a tokenizar, tokens fijos) de un ``content`` str o lista de partes."""
+    if not isinstance(valor, list):
+        return _texto(valor), 0
+    textos: list[str] = []
+    fijos = 0
+    for parte in valor:
+        if isinstance(parte, str):
+            textos.append(parte)
+        elif isinstance(parte, dict) and parte.get("type") == "text":
+            textos.append(_texto(parte.get("text")))
+        elif isinstance(parte, dict):
+            fijos += _parte_no_textual(parte)
+        else:
+            textos.append(_texto(parte))
+    return " ".join(t for t in textos if t), fijos
+
+
+def _prompt(mensajes: Any, payload: dict[str, Any] | None = None) -> tuple[str, int]:
+    """Entrada facturable cuando no hay ``prompt_tokens``: (texto, tokens fijos).
 
     Además del ``content`` de cada mensaje cuenta lo que también ocupa prompt:
     ``role``, ``name``, ``tool_call_id``, ``tool_calls``/``function_call`` de
     los mensajes del asistente y las definiciones de herramientas del payload.
-    Solo contar ``content`` infraestimaba (y liberaba casi toda la reserva de)
-    peticiones con tools. El enmarcado por mensaje lo añade
+    Las partes multimodales (imágenes, audio, ficheros) van como tokens fijos o
+    por bytes, sin tokenizar su base64. El enmarcado por mensaje lo añade
     :func:`estimate_prompt_tokens`.
     """
     partes: list[str] = []
+    fijos = 0
     for m in mensajes or []:
         if not isinstance(m, dict):
             continue
         for campo in ("role", "content", "name", "tool_call_id", "tool_calls", "function_call"):
-            texto = _texto(m.get(campo))
+            if campo == "content":
+                texto, extra = _contenido(m.get(campo))
+                fijos += extra
+            else:
+                texto = _texto(m.get(campo))
             if texto:
                 partes.append(texto)
     for campo in _CAMPOS_PROMPT:
         texto = _texto((payload or {}).get(campo))
         if texto:
             partes.append(texto)
-    return " ".join(partes)
+    return " ".join(partes), fijos
 
 
 # Enmarcado de la plantilla de chat (fórmula del cookbook de OpenAI): unos 4
@@ -89,10 +144,10 @@ def estimate_prompt_tokens(
     Una sola fórmula para la reserva de presupuesto y para la liquidación sin
     ``prompt_tokens`` (no streaming y streaming).
     """
-    texto = prompt_text(mensajes, payload)
+    texto, fijos = _prompt(mensajes, payload)
     n = sum(1 for m in mensajes or [] if isinstance(m, dict))
     contenido = estimador(texto, model) if texto else 0
-    return contenido + n * TOKENS_POR_MENSAJE + TOKENS_CEBADO_RESPUESTA
+    return contenido + fijos + n * TOKENS_POR_MENSAJE + TOKENS_CEBADO_RESPUESTA
 
 
 def _llamadas_texto(fuente: dict[str, Any]) -> list[str]:
@@ -137,12 +192,13 @@ def _razonamiento_texto(fuente: dict[str, Any]) -> list[str]:
 
 
 def completion_text(mensaje: Any) -> str:
-    """Texto generado de un ``message`` (o ``delta``): contenido, refusal,
-    razonamiento y tool calls.
+    """Texto generado de un ``message`` (o ``delta``) salvo el audio: contenido,
+    refusal, razonamiento y tool calls.
 
     Una respuesta solo de tool calls, de negativa o con razonamiento trae el
     texto fuera de ``content``; sin contarlo se facturaban 0 tokens de salida
-    (o solo la respuesta final, sin el razonamiento).
+    (o solo la respuesta final, sin el razonamiento). El audio lo cuenta
+    :class:`CompletionEstimate`.
     """
     if not isinstance(mensaje, dict):
         return ""
@@ -151,51 +207,57 @@ def completion_text(mensaje: Any) -> str:
         texto for texto in (mensaje.get("content"), mensaje.get("refusal"))
         if isinstance(texto, str)
     ]
-    audio = mensaje.get("audio")
-    transcripcion = audio.get("transcript") if isinstance(audio, dict) else None
-    if isinstance(transcripcion, str):
-        partes.append(transcripcion)  # salida de audio: su transcripción
     return "".join(partes + _razonamiento_texto(mensaje) + _llamadas_texto(mensaje))
 
 
-# Audio generado sin transcripción: cota conservadora de ~200 bytes de audio
-# por token (≈20 tokens/s a 32 kbps; con PCM sobreestima, nunca factura 0).
-AUDIO_BYTES_POR_TOKEN = 200
+class _Eleccion:
+    """Salida acumulada de una elección (``choices[i]``)."""
+
+    def __init__(self) -> None:
+        self.texto: list[str] = []
+        self.transcripcion: list[str] = []
+        self.audio_base64 = 0  # caracteres base64 de audio.data
 
 
 class CompletionEstimate:
-    """Acumula la salida generada (``message`` o ``delta``) para estimar
-    ``completion_tokens`` cuando el backend no los reporta.
+    """Acumula la salida generada (``message`` o ``delta``, por elección) para
+    estimar ``completion_tokens`` cuando el backend no los reporta.
 
-    Texto (contenido, refusal, razonamiento, tool calls, transcripción del
-    audio) se estima con el tokenizador; el audio que solo llega como
-    ``audio.data`` (base64) se estima por bytes, y solo si no hubo
-    transcripción para no contar dos veces la misma salida.
+    El texto se estima con el tokenizador. El audio de cada elección cuenta
+    como el máximo entre su transcripción tokenizada y la cota por bytes de
+    ``audio.data``: son la misma salida en dos formas, así que no se suman,
+    pero la transcripción (más corta) no debe tapar el audio, y la de una
+    elección no afecta a los datos de otra.
     """
 
     def __init__(self) -> None:
-        self._partes: list[str] = []
-        self._bytes_audio = 0
-        self._con_transcripcion = False
+        self._elecciones: dict[Any, _Eleccion] = {}
 
-    def add(self, mensaje: Any) -> None:
+    def add(self, mensaje: Any, indice: Any = 0) -> None:
+        if not isinstance(mensaje, dict):
+            return
+        clave = indice if isinstance(indice, int) and not isinstance(indice, bool) else 0
+        eleccion = self._elecciones.setdefault(clave, _Eleccion())
         texto = completion_text(mensaje)
         if texto:
-            self._partes.append(texto)
-        audio = mensaje.get("audio") if isinstance(mensaje, dict) else None
+            eleccion.texto.append(texto)
+        audio = mensaje.get("audio")
         if not isinstance(audio, dict):
             return
         if isinstance(audio.get("transcript"), str) and audio["transcript"]:
-            self._con_transcripcion = True
-        datos = audio.get("data")
-        if isinstance(datos, str):
-            self._bytes_audio += len(datos) * 3 // 4  # base64 → bytes
+            eleccion.transcripcion.append(audio["transcript"])
+        if isinstance(audio.get("data"), str):
+            eleccion.audio_base64 += len(audio["data"])
 
     def tokens(self, model: str, estimador: Callable[[str, str], int]) -> int:
-        texto = "".join(self._partes)
-        total = estimador(texto, model) if texto else 0
-        if self._bytes_audio and not self._con_transcripcion:
-            total += max(1, -(-self._bytes_audio // AUDIO_BYTES_POR_TOKEN))
+        total = 0
+        for eleccion in self._elecciones.values():
+            texto = "".join(eleccion.texto)
+            total += estimador(texto, model) if texto else 0
+            transcripcion = "".join(eleccion.transcripcion)
+            por_texto = estimador(transcripcion, model) if transcripcion else 0
+            por_bytes = _tokens_por_bytes(eleccion.audio_base64) if eleccion.audio_base64 else 0
+            total += max(por_texto, por_bytes)
         return total
 
 
