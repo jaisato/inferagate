@@ -53,7 +53,6 @@ def reported_tokens(uso: Any, campo: str) -> int | None:
     return int(valor)
 
 
-
 def _anular_no_finitos(valor: Any) -> Any:
     """Copia de ``valor`` con los float no finitos anulados, a cualquier nivel.
 
@@ -116,11 +115,12 @@ TOKENS_IMAGEN_REF = MAX_TOKENS_IMAGEN_HIGH
 # desconocido), la cota.
 FICHERO_BYTES_POR_TOKEN = 4
 TOKENS_FICHERO_REF = 8000
-# Audio (`input_audio`, `audio.data` de salida o del historial): los bytes de
+# Audio de entrada (`input_audio`, `audio.data` del historial): los bytes de
 # transporte tampoco acotan los tokens (un audio a bajo bitrate dura mucho más
 # de lo que ocupa), así que cuenta max(cota por bytes, esta cota), también
 # heurística y configurable (IG_BUDGET_ESTIMATE_AUDIO_TOKENS; súbela si se
-# envían audios largos).
+# envían audios largos). La misma cota es la reserva de salida de audio por
+# elección cuando se pide audio.
 TOKENS_AUDIO_REF = 8000
 
 
@@ -313,24 +313,6 @@ def estimate_prompt_tokens(
     return contenido + fijos + n * TOKENS_POR_MENSAJE + TOKENS_CEBADO_RESPUESTA
 
 
-def _llamadas_texto(fuente: dict[str, Any]) -> list[str]:
-    """``id``, ``type``, nombre y argumentos de ``tool_calls`` y del legado
-    ``function_call`` (el enmarcado por llamada lo suma :class:`CompletionEstimate`)."""
-    partes: list[str] = []
-    funciones: list[Any] = []
-    for c in fuente.get("tool_calls") or []:
-        if isinstance(c, dict):
-            partes.extend(c[campo] for campo in ("id", "type") if isinstance(c.get(campo), str))
-            funciones.append(c.get("function"))
-    funciones.append(fuente.get("function_call"))
-    for f in funciones:
-        if isinstance(f, dict):
-            for campo in ("name", "arguments"):
-                if isinstance(f.get(campo), str):
-                    partes.append(f[campo])
-    return partes
-
-
 def _razonamiento_texto(fuente: dict[str, Any]) -> list[str]:
     """Razonamiento generado: ``reasoning_content``/``reasoning`` (texto) o, si
     no vienen, ``reasoning_details`` (lista de bloques; mismo razonamiento en
@@ -355,102 +337,6 @@ def _razonamiento_texto(fuente: dict[str, Any]) -> list[str]:
         # mejor sobreestimar que dejar ese razonamiento sin facturar.
         partes.extend(textos or [_texto(bloque)])
     return partes
-
-
-def completion_text(mensaje: Any) -> str:
-    """Texto generado de un ``message`` (o ``delta``) salvo el audio: contenido,
-    refusal, razonamiento y tool calls.
-
-    Una respuesta solo de tool calls, de negativa o con razonamiento trae el
-    texto fuera de ``content``; sin contarlo se facturaban 0 tokens de salida
-    (o solo la respuesta final, sin el razonamiento). El audio lo cuenta
-    :class:`CompletionEstimate`.
-    """
-    if not isinstance(mensaje, dict):
-        return ""
-    # `refusal` (negativa del modelo, con `content: null`) también es salida.
-    partes = [
-        texto for texto in (mensaje.get("content"), mensaje.get("refusal"))
-        if isinstance(texto, str)
-    ]
-    return "".join(partes + _razonamiento_texto(mensaje) + _llamadas_texto(mensaje))
-
-
-# Enmarcado de cada tool call generada (tokens especiales, JSON de la llamada)
-# que no aparece como texto: cota conservadora por llamada.
-TOKENS_POR_LLAMADA = 12
-
-
-class _Eleccion:
-    """Salida acumulada de una elección (``choices[i]``)."""
-
-    def __init__(self) -> None:
-        self.texto: list[str] = []
-        self.transcripcion: list[str] = []
-        self.audio_base64 = 0  # caracteres base64 de audio.data
-        # Llamadas distintas: en streaming una llamada llega troceada en varios
-        # deltas con el mismo `index`, y debe contar su enmarcado una sola vez.
-        self.llamadas: set[Any] = set()
-
-
-class CompletionEstimate:
-    """Acumula la salida generada (``message`` o ``delta``, por elección) para
-    estimar ``completion_tokens`` cuando el backend no los reporta.
-
-    El texto se estima con el tokenizador, más ``TOKENS_POR_LLAMADA`` por cada
-    tool call distinta (o ``function_call``). El audio de cada elección cuenta
-    como el máximo entre su transcripción tokenizada y la cota por bytes de
-    ``audio.data`` (nunca por debajo de ``cotas.audio``): son la misma
-    salida en dos formas, así que no se suman,
-    pero la transcripción (más corta) no debe tapar el audio, y la de una
-    elección no afecta a los datos de otra.
-    """
-
-    def __init__(self, cotas: Cotas = COTAS_POR_DEFECTO) -> None:
-        self._elecciones: dict[Any, _Eleccion] = {}
-        self._cotas = cotas
-
-    def add(self, mensaje: Any, indice: Any = 0) -> None:
-        if not isinstance(mensaje, dict):
-            return
-        clave = indice if isinstance(indice, int) and not isinstance(indice, bool) else 0
-        eleccion = self._elecciones.setdefault(clave, _Eleccion())
-        texto = completion_text(mensaje)
-        if texto:
-            eleccion.texto.append(texto)
-        llamadas = mensaje.get("tool_calls")
-        for posicion, llamada in enumerate(llamadas if isinstance(llamadas, list) else []):
-            if isinstance(llamada, dict):
-                idx = llamada.get("index")
-                if isinstance(idx, int) and not isinstance(idx, bool):
-                    eleccion.llamadas.add(("tool", idx))
-                else:  # mensaje completo (no streaming): una llamada por elemento
-                    eleccion.llamadas.add(("tool", len(eleccion.llamadas), posicion))
-        if isinstance(mensaje.get("function_call"), dict):
-            eleccion.llamadas.add(("function_call",))
-        audio = mensaje.get("audio")
-        if not isinstance(audio, dict):
-            return
-        if isinstance(audio.get("transcript"), str) and audio["transcript"]:
-            eleccion.transcripcion.append(audio["transcript"])
-        if isinstance(audio.get("data"), str):
-            eleccion.audio_base64 += len(audio["data"])
-
-    def tokens(self, model: str, estimador: Callable[[str, str], int]) -> int:
-        total = 0
-        for eleccion in self._elecciones.values():
-            texto = "".join(eleccion.texto)
-            total += estimador(texto, model) if texto else 0
-            total += TOKENS_POR_LLAMADA * len(eleccion.llamadas)
-            transcripcion = "".join(eleccion.transcripcion)
-            por_texto = estimador(transcripcion, model) if transcripcion else 0
-            por_bytes = (
-                _tokens_audio(eleccion.audio_base64, self._cotas.audio)
-                if eleccion.audio_base64
-                else 0
-            )
-            total += max(por_texto, por_bytes)
-        return total
 
 
 class UsageRecorder:

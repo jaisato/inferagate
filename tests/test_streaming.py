@@ -147,8 +147,9 @@ def _chunk(delta: dict, **extra) -> bytes:
 
 
 async def test_streaming_sin_usage_cuenta_tool_calls_y_tools(app, client, clave):
-    """Stream solo de tool calls con usage nulo: se acumulaba solo
-    `delta.content` (salida 0) y la entrada ignoraba las definiciones de tools."""
+    """Stream solo de tool calls con usage nulo: la entrada estimada incluye las
+    definiciones de tools (antes se ignoraban) y la salida se liquida a la
+    reservada."""
     trozo = '{"q": "' + "real decreto " * 30
     usage_nulo = {"usage": {"prompt_tokens": None, "completion_tokens": None}}
     variantes = {
@@ -195,30 +196,6 @@ async def test_streaming_sin_usage_cuenta_tool_calls_y_tools(app, client, clave)
         assert fila.tokens_in >= len(json.dumps(herramienta, ensure_ascii=False)) // 8
 
 
-async def test_streaming_sin_usage_cuenta_refusal(app, client, clave):
-    """Las negativas llegan en `delta.refusal` con `content: null`."""
-    trozo = "No puedo ayudar con esa petición. " * 10
-    cuerpo = (
-        _chunk({"role": "assistant", "content": None, "refusal": trozo})
-        + _chunk({"refusal": trozo})
-        + _chunk({}, usage={"prompt_tokens": 5, "completion_tokens": None})
-        + b"data: [DONE]\n\n"
-    )
-    with respx.mock(assert_all_called=True) as mock:
-        mock.post("http://backend-a.test/v1/chat/completions").mock(
-            return_value=Response(200, content=cuerpo, headers={"content-type": "text/event-stream"})
-        )
-        r = await client.post(
-            "/v1/chat/completions",
-            json=_peticion(max_tokens=1),
-            headers={"Authorization": f"Bearer {clave}"},
-        )
-    assert r.status_code == 200
-    with app.state.session_factory() as session:
-        fila = session.query(Usage).order_by(Usage.id.desc()).first()
-    assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
-
-
 async def test_streaming_sin_prompt_tokens_cuenta_enmarcado_por_mensaje(app, client, clave):
     """N mensajes vacíos deben estimarse al menos como N × enmarcado por mensaje."""
     from inferagate.api.usage import TOKENS_CEBADO_RESPUESTA, TOKENS_POR_MENSAJE
@@ -242,114 +219,6 @@ async def test_streaming_sin_prompt_tokens_cuenta_enmarcado_por_mensaje(app, cli
     with app.state.session_factory() as session:
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
     assert fila.tokens_in >= n * TOKENS_POR_MENSAJE + TOKENS_CEBADO_RESPUESTA
-
-
-async def test_streaming_sin_usage_cuenta_razonamiento(app, client, clave):
-    """El razonamiento llega en `delta.reasoning_content`/`reasoning`/`reasoning_details`."""
-    trozo = "Primero analizo la pregunta y descarto opciones. " * 10
-    variantes = [
-        [{"reasoning_content": trozo}, {"reasoning_content": trozo}],
-        [{"reasoning": trozo}, {"reasoning": trozo}],
-        [
-            {"reasoning_details": [{"type": "reasoning.text", "text": trozo}]},
-            {"reasoning_details": [{"type": "reasoning.text", "text": trozo}]},
-        ],
-    ]
-    for deltas in variantes:
-        cuerpo = (
-            b"".join(_chunk(d) for d in deltas)
-            + _chunk({"content": "Sí."})
-            + _chunk({}, usage={"prompt_tokens": 5, "completion_tokens": None})
-            + b"data: [DONE]\n\n"
-        )
-        with respx.mock(assert_all_called=True) as mock:
-            mock.post("http://backend-a.test/v1/chat/completions").mock(
-                return_value=Response(
-                    200, content=cuerpo, headers={"content-type": "text/event-stream"}
-                )
-            )
-            r = await client.post(
-                "/v1/chat/completions",
-                json=_peticion(max_tokens=1),
-                headers={"Authorization": f"Bearer {clave}"},
-            )
-        assert r.status_code == 200
-        with app.state.session_factory() as session:
-            fila = session.query(Usage).order_by(Usage.id.desc()).first()
-        assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
-
-
-async def test_streaming_sin_usage_cuenta_audio(app, client, clave):
-    """`delta.audio` con transcripción o solo con datos base64."""
-    import base64
-
-    from inferagate.api.usage import AUDIO_BYTES_POR_TOKEN
-
-    trozo = "Hola, esta es una respuesta hablada bastante larga. " * 5
-    datos = base64.b64encode(b"\x00" * 10_000).decode()
-    variantes = [
-        ([{"audio": {"id": "a1", "transcript": trozo}}, {"audio": {"transcript": trozo}}],
-         (2 * len(trozo)) // 8),
-        ([{"audio": {"id": "a2", "data": datos}}, {"audio": {"data": datos}}],
-         20_000 // AUDIO_BYTES_POR_TOKEN),
-    ]
-    for deltas, _minimo in variantes:
-        cuerpo = (
-            b"".join(_chunk({"role": "assistant", "content": None, **d}) for d in deltas)
-            + _chunk({}, usage={"prompt_tokens": 5, "completion_tokens": None})
-            + b"data: [DONE]\n\n"
-        )
-        with respx.mock(assert_all_called=True) as mock:
-            mock.post("http://backend-a.test/v1/chat/completions").mock(
-                return_value=Response(
-                    200, content=cuerpo, headers={"content-type": "text/event-stream"}
-                )
-            )
-            r = await client.post(
-                "/v1/chat/completions",
-                json=_peticion(max_tokens=1),
-                headers={"Authorization": f"Bearer {clave}"},
-            )
-        assert r.status_code == 200
-        with app.state.session_factory() as session:
-            fila = session.query(Usage).order_by(Usage.id.desc()).first()
-        assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
-
-
-async def test_streaming_audio_transcripcion_no_tapa_datos(app, client, clave):
-    """En streaming, la transcripción corta de una elección no descarta los
-    bytes de audio (de la misma ni de otra elección)."""
-    import base64
-
-    datos = base64.b64encode(b"\x00" * 20_000).decode()
-
-    def _chunk_idx(indice: int, delta: dict) -> bytes:
-        cuerpo = {
-            "id": "c1", "object": "chat.completion.chunk", "model": "model-a",
-            "choices": [{"index": indice, "delta": delta}],
-        }
-        return b"data: " + json.dumps(cuerpo).encode() + b"\n\n"
-
-    cuerpo = (
-        _chunk_idx(0, {"role": "assistant", "audio": {"id": "a", "transcript": "Hola."}})
-        + _chunk_idx(0, {"audio": {"data": datos}})
-        + _chunk_idx(1, {"role": "assistant", "audio": {"id": "b", "data": datos}})
-        + _chunk({}, usage={"prompt_tokens": 5, "completion_tokens": None})
-        + b"data: [DONE]\n\n"
-    )
-    with respx.mock(assert_all_called=True) as mock:
-        mock.post("http://backend-a.test/v1/chat/completions").mock(
-            return_value=Response(200, content=cuerpo, headers={"content-type": "text/event-stream"})
-        )
-        r = await client.post(
-            "/v1/chat/completions",
-            json=_peticion(max_tokens=1),
-            headers={"Authorization": f"Bearer {clave}"},
-        )
-    assert r.status_code == 200
-    with app.state.session_factory() as session:
-        fila = session.query(Usage).order_by(Usage.id.desc()).first()
-    assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
 
 
 @pytest.mark.parametrize(
@@ -379,26 +248,19 @@ async def test_streaming_usage_no_finito_se_estima(app, client, clave, valor):
     assert fila.tokens_out == app.state.gateway.settings.budget_estimate_max_tokens
 
 
-async def test_streaming_sin_completion_tokens_reserva_y_tool_calls(app, client, clave):
-    """Streaming: sin completion_tokens la salida no baja de la reservada, y
-    cada tool call (troceada en varios deltas) cuenta su enmarcado una vez."""
-    from inferagate.api.usage import TOKENS_POR_LLAMADA
-
+async def test_streaming_sin_completion_tokens_se_liquida_a_la_reserva(app, client, clave):
+    """Streaming: sin completion_tokens la salida se liquida exactamente a la
+    reservada (max_tokens), tanto con texto como con tool calls troceadas."""
     usage_nulo = _chunk({}, usage={"prompt_tokens": 5, "completion_tokens": None})
     cuerpo_texto = _chunk({"role": "assistant", "content": "Sí."}) + usage_nulo
-    n = 30
     llamadas = b"".join(
         _chunk({"tool_calls": [{"index": i, "id": f"call_{i}", "type": "function",
                                 "function": {"name": "f", "arguments": ""}}]})
         + _chunk({"tool_calls": [{"index": i, "function": {"arguments": ""}}]})
-        for i in range(n)
+        for i in range(30)
     )
     cuerpo_llamadas = _chunk({"role": "assistant", "content": None}) + llamadas + usage_nulo
-    for cuerpo, extra, _minimo, _maximo in (
-        (cuerpo_texto, {"max_tokens": 300}, 300, 300),
-        # Enmarcado por llamada + id/type/nombre (≈15 caracteres por llamada).
-        (cuerpo_llamadas, {"max_tokens": 1}, n * TOKENS_POR_LLAMADA, n * (TOKENS_POR_LLAMADA + 20)),
-    ):
+    for cuerpo, extra in ((cuerpo_texto, {"max_tokens": 300}), (cuerpo_llamadas, {"max_tokens": 7})):
         with respx.mock(assert_all_called=True) as mock:
             mock.post("http://backend-a.test/v1/chat/completions").mock(
                 return_value=Response(
@@ -418,27 +280,22 @@ async def test_streaming_sin_completion_tokens_reserva_y_tool_calls(app, client,
         assert fila.tokens_out == extra["max_tokens"], extra  # la salida reservada
 
 
-async def test_streaming_audio_base64_nunca_por_debajo_de_la_cota(app, client, clave, monkeypatch):
-    """`delta.audio.data` corto: la salida cuenta al menos la cota de audio."""
-    import base64
-
-    monkeypatch.setattr(app.state.gateway.settings, "budget_estimate_audio_tokens", 3000)
-    corto = base64.b64encode(b"\x00" * 2_000).decode()
-    cuerpo = (
-        _chunk({"role": "assistant", "content": None, "audio": {"id": "a", "data": corto}})
-        + _chunk({}, usage={"prompt_tokens": 5, "completion_tokens": None})
-        + b"data: [DONE]\n\n"
+async def test_streaming_limite_inyectado_usa_el_parametro_configurado(
+    app, client, clave, monkeypatch
+):
+    monkeypatch.setattr(
+        app.state.gateway.settings, "budget_injected_limit_param", "max_completion_tokens"
     )
     with respx.mock(assert_all_called=True) as mock:
-        mock.post("http://backend-a.test/v1/chat/completions").mock(
-            return_value=Response(200, content=cuerpo, headers={"content-type": "text/event-stream"})
+        ruta = mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(
+                200, content=SSE_CHUNKS, headers={"content-type": "text/event-stream"}
+            )
         )
         r = await client.post(
-            "/v1/chat/completions",
-            json=_peticion(max_tokens=1),
-            headers={"Authorization": f"Bearer {clave}"},
+            "/v1/chat/completions", json=_peticion(), headers={"Authorization": f"Bearer {clave}"}
         )
     assert r.status_code == 200
-    with app.state.session_factory() as session:
-        fila = session.query(Usage).order_by(Usage.id.desc()).first()
-    assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
+    reenviado = json.loads(ruta.calls.last.request.content)
+    assert reenviado["max_completion_tokens"] == app.state.gateway.settings.budget_estimate_max_tokens
+    assert "max_tokens" not in reenviado

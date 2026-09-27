@@ -286,62 +286,6 @@ async def test_sin_prompt_tokens_la_estimacion_incluye_tools(app, client, clave)
     assert con_historial_tools.tokens_in >= base.tokens_in + 150
 
 
-async def test_sin_completion_tokens_cuenta_tool_calls_generadas(app, client, clave):
-    """Respuesta solo de tool calls (`content: null`): los argumentos generados
-    se facturaban como 0 tokens de salida."""
-    argumentos = json.dumps({"q": "real decreto " * 60})
-    for i, mensaje in enumerate((
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": "call_1",
-                    "type": "function",
-                    "function": {"name": "buscar_boletin", "arguments": argumentos},
-                }
-            ],
-        },
-        {
-            "role": "assistant",
-            "content": None,
-            "function_call": {"name": "buscar_boletin", "arguments": argumentos},
-        },
-    )):
-        cuerpo = chat_response()
-        cuerpo["choices"][0]["message"] = mensaje
-        cuerpo["usage"] = {"prompt_tokens": 10, "completion_tokens": None}
-        with respx.mock(assert_all_called=True) as mock:
-            mock.post("http://backend-a.test/v1/chat/completions").mock(
-                return_value=Response(200, json=cuerpo)
-            )
-            peticion = _peticion(messages=[{"role": "user", "content": f"Busca {i}"}], max_tokens=1)
-            r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
-        assert r.status_code == 200
-        with app.state.session_factory() as session:
-            fila = session.query(Usage).order_by(Usage.id.desc()).first()
-        # Cota holgada: vale con tiktoken o con la heurística de 4 chars/token.
-        assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
-
-
-async def test_sin_completion_tokens_cuenta_refusal(app, client, clave):
-    """Una negativa trae `content: null` y el texto en `message.refusal`."""
-    negativa = "No puedo ayudar con esa petición. " * 20
-    cuerpo = chat_response()
-    cuerpo["choices"][0]["message"] = {"role": "assistant", "content": None, "refusal": negativa}
-    cuerpo["usage"] = {"prompt_tokens": 10, "completion_tokens": None}
-    with respx.mock(assert_all_called=True) as mock:
-        mock.post("http://backend-a.test/v1/chat/completions").mock(
-            return_value=Response(200, json=cuerpo)
-        )
-        peticion = _peticion(messages=[{"role": "user", "content": "Algo prohibido"}], max_tokens=1)
-        r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
-    assert r.status_code == 200
-    with app.state.session_factory() as session:
-        fila = session.query(Usage).order_by(Usage.id.desc()).first()
-    assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
-
-
 async def test_embeddings_tokenizados_sin_usage_cuentan_ids(app, client, clave):
     """Con entrada ya tokenizada se cuentan los IDs, no el texto decimal."""
     respuesta = {
@@ -398,60 +342,6 @@ async def test_sin_prompt_tokens_cuenta_enmarcado_por_mensaje(app, client, clave
     )
 
 
-async def test_sin_completion_tokens_cuenta_razonamiento(app, client, clave):
-    """El razonamiento (`reasoning_content`, `reasoning`, `reasoning_details`)
-    es salida generada: sin contarlo la respuesta se facturaba como ~1 token."""
-    razonamiento = "Primero analizo la pregunta y descarto opciones. " * 20
-    variantes = [
-        {"reasoning_content": razonamiento},
-        {"reasoning": razonamiento},
-        {"reasoning_details": [{"type": "reasoning.text", "text": razonamiento}]},
-    ]
-    for i, extra in enumerate(variantes):
-        cuerpo = chat_response(content="Sí.")
-        cuerpo["choices"][0]["message"].update(extra)
-        cuerpo["usage"] = {"prompt_tokens": 10, "completion_tokens": None}
-        with respx.mock(assert_all_called=True) as mock:
-            mock.post("http://backend-a.test/v1/chat/completions").mock(
-                return_value=Response(200, json=cuerpo)
-            )
-            peticion = _peticion(messages=[{"role": "user", "content": f"Piensa {i}"}], max_tokens=1)
-            r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
-        assert r.status_code == 200
-        with app.state.session_factory() as session:
-            fila = session.query(Usage).order_by(Usage.id.desc()).first()
-        assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
-
-
-async def test_sin_completion_tokens_cuenta_audio(app, client, clave):
-    """Salida solo de audio (`content: null`): se cuenta la transcripción o,
-    si solo llegan los datos, una cota por bytes; antes se facturaban 0."""
-    import base64
-
-    from inferagate.api.usage import AUDIO_BYTES_POR_TOKEN
-
-    transcripcion = "Hola, esta es una respuesta hablada bastante larga. " * 10
-    datos = base64.b64encode(b"\x00" * 20_000).decode()
-    variantes = [
-        ({"id": "a1", "transcript": transcripcion}, len(transcripcion) // 8),
-        ({"id": "a2", "data": datos}, 20_000 // AUDIO_BYTES_POR_TOKEN),
-    ]
-    for i, (audio, _minimo) in enumerate(variantes):
-        cuerpo = chat_response()
-        cuerpo["choices"][0]["message"] = {"role": "assistant", "content": None, "audio": audio}
-        cuerpo["usage"] = {"prompt_tokens": 10, "completion_tokens": None}
-        with respx.mock(assert_all_called=True) as mock:
-            mock.post("http://backend-a.test/v1/chat/completions").mock(
-                return_value=Response(200, json=cuerpo)
-            )
-            peticion = _peticion(messages=[{"role": "user", "content": f"Habla {i}"}], max_tokens=1)
-            r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
-        assert r.status_code == 200
-        with app.state.session_factory() as session:
-            fila = session.query(Usage).order_by(Usage.id.desc()).first()
-        assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
-
-
 async def test_sin_prompt_tokens_imagen_en_data_uri_no_tokeniza_base64(app, client, clave):
     """Las partes multimodales no se tokenizan como texto: una imagen de ~200 KB
     en data: URI daba decenas de miles de tokens; ahora cuenta una cota fija."""
@@ -485,40 +375,6 @@ async def test_sin_prompt_tokens_imagen_en_data_uri_no_tokeniza_base64(app, clie
         with app.state.session_factory() as session:
             fila = session.query(Usage).order_by(Usage.id.desc()).first()
         assert maximo <= fila.tokens_in <= maximo + 50, detalle
-
-
-async def test_sin_completion_tokens_audio_por_eleccion_y_maximo(app, client, clave):
-    """El audio cuenta max(transcripción, bytes) por elección: una transcripción
-    corta no tapa los datos, ni la de una elección los de otra."""
-    import base64
-
-    datos = base64.b64encode(b"\x00" * 40_000).decode()
-    variantes = [
-        # Transcripción corta + datos en la misma elección → manda la cota por bytes.
-        [{"index": 0, "message": {"role": "assistant", "content": None,
-                                  "audio": {"id": "a", "transcript": "Hola.", "data": datos}}}],
-        # Transcripción en la elección 0 y solo datos en la 1.
-        [
-            {"index": 0, "message": {"role": "assistant", "content": None,
-                                     "audio": {"id": "a", "transcript": "Hola."}}},
-            {"index": 1, "message": {"role": "assistant", "content": None,
-                                     "audio": {"id": "b", "data": datos}}},
-        ],
-    ]
-    for i, elecciones in enumerate(variantes):
-        cuerpo = chat_response()
-        cuerpo["choices"] = elecciones
-        cuerpo["usage"] = {"prompt_tokens": 10, "completion_tokens": None}
-        with respx.mock(assert_all_called=True) as mock:
-            mock.post("http://backend-a.test/v1/chat/completions").mock(
-                return_value=Response(200, json=cuerpo)
-            )
-            peticion = _peticion(messages=[{"role": "user", "content": f"Audio {i}"}], max_tokens=1)
-            r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
-        assert r.status_code == 200
-        with app.state.session_factory() as session:
-            fila = session.query(Usage).order_by(Usage.id.desc()).first()
-        assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
 
 
 async def test_sin_prompt_tokens_ficheros_en_linea_y_por_referencia(app, client, clave, monkeypatch):
@@ -685,36 +541,9 @@ async def test_sin_completion_tokens_se_liquida_a_la_salida_reservada(app, clien
         assert session.query(Usage).order_by(Usage.id.desc()).first().tokens_out == 2
 
 
-async def test_sin_completion_tokens_cuenta_enmarcado_por_tool_call(app, client, clave):
-    """Muchas tool calls vacías (sin argumentos) cuentan su id, type y un
-    enmarcado por llamada; antes solo el nombre."""
-    n = 40
-    cuerpo = chat_response()
-    cuerpo["choices"][0]["message"] = {
-        "role": "assistant",
-        "content": None,
-        "tool_calls": [
-            {"id": f"call_{i}", "type": "function", "function": {"name": "f", "arguments": ""}}
-            for i in range(n)
-        ],
-    }
-    cuerpo["usage"] = {"prompt_tokens": 10, "completion_tokens": None}
-    with respx.mock(assert_all_called=True) as mock:
-        mock.post("http://backend-a.test/v1/chat/completions").mock(
-            return_value=Response(200, json=cuerpo)
-        )
-        # max_tokens=1 para que el suelo de la reserva no tape la estimación.
-        peticion = _peticion(messages=[{"role": "user", "content": "Llama"}], max_tokens=1)
-        r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
-    assert r.status_code == 200
-    with app.state.session_factory() as session:
-        fila = session.query(Usage).order_by(Usage.id.desc()).first()
-    assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
-
-
 async def test_audio_base64_nunca_por_debajo_de_la_cota(app, client, clave, monkeypatch):
-    """Un audio pequeño a bajo bitrate puede durar mucho: `input_audio` (entrada)
-    y `audio.data` (salida) cuentan al menos IG_BUDGET_ESTIMATE_AUDIO_TOKENS."""
+    """Un audio pequeño a bajo bitrate puede durar mucho: `input_audio` cuenta al
+    menos IG_BUDGET_ESTIMATE_AUDIO_TOKENS en la estimación de entrada."""
     import base64
 
     monkeypatch.setattr(app.state.gateway.settings, "budget_estimate_audio_tokens", 3000)
@@ -742,22 +571,6 @@ async def test_audio_base64_nunca_por_debajo_de_la_cota(app, client, clave, monk
     with app.state.session_factory() as session:
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
     assert 3000 <= fila.tokens_in <= 3000 + 60
-    # Salida: audio.data sin transcripción.
-    cuerpo = chat_response()
-    cuerpo["choices"][0]["message"] = {
-        "role": "assistant", "content": None, "audio": {"id": "a", "data": corto},
-    }
-    cuerpo["usage"] = {"prompt_tokens": 10, "completion_tokens": None}
-    with respx.mock(assert_all_called=True) as mock:
-        mock.post("http://backend-a.test/v1/chat/completions").mock(
-            return_value=Response(200, json=cuerpo)
-        )
-        peticion = _peticion(messages=[{"role": "user", "content": "Habla"}], max_tokens=1)
-        r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
-    assert r.status_code == 200
-    with app.state.session_factory() as session:
-        fila = session.query(Usage).order_by(Usage.id.desc()).first()
-    assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
 
 
 async def test_usage_anidado_no_finito_se_anula(app, client, clave):
@@ -1074,3 +887,77 @@ async def test_limites_enormes_del_cliente_no_revientan(app, client, clave, camp
     codigo = "budget_insufficient" if estado == 429 else "invalid_json"
     assert r.json()["error"]["code"] == codigo
     assert not ruta.called
+
+
+@pytest.mark.parametrize("parametro", ["max_tokens", "max_completion_tokens"])
+async def test_limite_inyectado_usa_el_parametro_configurado(
+    app, client, clave, monkeypatch, parametro
+):
+    """IG_BUDGET_INJECTED_LIMIT_PARAM elige la clave del límite inyectado (los
+    modelos de razonamiento de OpenAI rechazan `max_tokens`)."""
+    ajustes = app.state.gateway.settings
+    monkeypatch.setattr(ajustes, "budget_injected_limit_param", parametro)
+    with respx.mock(assert_all_called=True) as mock:
+        ruta = mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=chat_response())
+        )
+        peticion = _peticion(messages=[{"role": "user", "content": f"Límite {parametro}"}])
+        r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
+    assert r.status_code == 200
+    reenviado = json.loads(ruta.calls.last.request.content)
+    assert reenviado[parametro] == ajustes.budget_estimate_max_tokens
+    otro = {"max_tokens", "max_completion_tokens"} - {parametro}
+    assert not otro & reenviado.keys()
+
+
+@pytest.mark.parametrize("parametro", ["max_tokens", "max_completion_tokens"])
+async def test_limite_inyectado_por_backend(app, client, clave, monkeypatch, parametro):
+    """`injected_limit_param` del backend manda sobre el ajuste global."""
+    monkeypatch.setattr(app.state.gateway.settings, "budget_injected_limit_param", "max_tokens")
+    chain, _ = app.state.gateway.router.chain_for("fast")
+    monkeypatch.setattr(chain[0], "injected_limit_param", parametro)
+    with respx.mock(assert_all_called=True) as mock:
+        ruta = mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=chat_response())
+        )
+        peticion = _peticion(messages=[{"role": "user", "content": f"Backend {parametro}"}])
+        r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
+    assert r.status_code == 200
+    reenviado = json.loads(ruta.calls.last.request.content)
+    assert parametro in reenviado
+    assert len({"max_tokens", "max_completion_tokens"} & reenviado.keys()) == 1
+
+
+@pytest.mark.parametrize("configurado", ["max_tokens", "max_completion_tokens"])
+@pytest.mark.parametrize("del_cliente", ["max_tokens", "max_completion_tokens"])
+async def test_limite_del_cliente_no_se_toca(
+    app, client, clave, monkeypatch, configurado, del_cliente
+):
+    """Si el cliente ya envía cualquiera de las dos claves no se inyecta nada."""
+    monkeypatch.setattr(app.state.gateway.settings, "budget_injected_limit_param", configurado)
+    with respx.mock(assert_all_called=True) as mock:
+        ruta = mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=chat_response())
+        )
+        peticion = _peticion(messages=[{"role": "user", "content": f"{configurado} {del_cliente}"}])
+        peticion[del_cliente] = 77
+        r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
+    assert r.status_code == 200
+    reenviado = json.loads(ruta.calls.last.request.content)
+    assert {"max_tokens", "max_completion_tokens"} & reenviado.keys() == {del_cliente}
+    assert reenviado[del_cliente] == 77
+
+
+def test_parametro_de_limite_validado():
+    from pydantic import ValidationError
+
+    from inferagate.config import BackendConfig
+    from inferagate.settings import Settings
+
+    assert Settings().budget_injected_limit_param == "max_tokens"
+    with pytest.raises(ValidationError):
+        Settings(budget_injected_limit_param="max_output_tokens")
+    base = {"name": "b", "base_url": "http://x/v1", "model": "m"}
+    assert BackendConfig(**base).injected_limit_param is None
+    with pytest.raises(ValidationError):
+        BackendConfig(**base, injected_limit_param="limit")

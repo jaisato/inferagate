@@ -6,6 +6,8 @@ Los ficheros declarativos (models.yaml / prices.yaml) se referencian por ruta.
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -82,15 +84,22 @@ class Settings(BaseSettings):
     # Tokens de salida supuestos al estimar el coste de una petición que no
     # fija max_tokens; la reserva usa esa estimación hasta conocer el uso real.
     budget_estimate_max_tokens: int = Field(default=1024, ge=1, le=MAX_TOKENS_COTA)
+    # Parámetro con que se inyecta ese límite en la petición reenviada cuando el
+    # cliente no fija `max_tokens` ni `max_completion_tokens`. "max_tokens" es
+    # el compatible con vLLM/Ollama y la mayoría de backends OpenAI-compatibles;
+    # los modelos de razonamiento de OpenAI lo rechazan y exigen
+    # "max_completion_tokens". Cada backend puede sobrescribirlo en models.yaml
+    # (`injected_limit_param`).
+    budget_injected_limit_param: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
     # Cota inferior de tokens de entrada por fichero (`file`) cuando el backend
     # no reporta usage: lo que cuenta un `file_id` (tamaño desconocido) y el
     # mínimo de un `file_data` en línea (sus bytes no acotan el texto extraído
     # de un PDF comprimido). Heurística de cota superior: súbela si hace falta.
     budget_estimate_file_ref_tokens: int = Field(default=8000, ge=1, le=MAX_TOKENS_COTA)
-    # Cota inferior de tokens por audio en base64 (`input_audio`, audio de
-    # salida o del historial) sin usage del backend: sus bytes no acotan la
-    # duración (bitrate desconocido). Heurística de cota superior: súbela si
-    # se envían audios largos.
+    # Cota inferior de tokens por audio en base64 de entrada (`input_audio` o
+    # historial) sin usage del backend: sus bytes no acotan la duración
+    # (bitrate desconocido). También es la reserva de salida de audio por
+    # elección cuando se pide audio. Heurística: súbela si hay audios largos.
     budget_estimate_audio_tokens: int = Field(default=8000, ge=1, le=MAX_TOKENS_COTA)
     # Tokens por imagen (detail high/auto) sin usage del backend cuando no se
     # pueden leer sus dimensiones (URL, file_id, formato desconocido). Por

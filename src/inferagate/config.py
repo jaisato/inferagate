@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, Field, field_validator
@@ -25,6 +26,10 @@ class BackendConfig(BaseModel):
     model: str  # modelo real que se envía al backend
     timeout: float = 60.0  # segundos
     max_context: int = 8192  # tokens de contexto admitidos (informativo/routing)
+    # Parámetro con que el gateway inyecta el límite de salida cuando el
+    # cliente no fija ninguno. None = el global IG_BUDGET_INJECTED_LIMIT_PARAM.
+    # Los modelos de razonamiento de OpenAI exigen "max_completion_tokens".
+    injected_limit_param: Literal["max_tokens", "max_completion_tokens"] | None = None
 
     @field_validator("base_url")
     @classmethod

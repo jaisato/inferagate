@@ -366,19 +366,24 @@ class Gateway:
             por_eleccion += self.settings.budget_estimate_audio_tokens
         return por_eleccion * _entero(payload.get("n"), 1)
 
-    def _payload_backend(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _payload_backend(
+        self, payload: dict[str, Any], backend: BackendConfig
+    ) -> dict[str, Any]:
         """Petición a reenviar: si el cliente no fija límite de salida, se
-        inyecta ``max_tokens`` = IG_BUDGET_ESTIMATE_MAX_TOKENS (+ la cota de
-        audio si se pide salida de audio) por elección, para que la reserva
-        sea un límite que el backend aplica de verdad. Se usa ``max_tokens``
-        por compatibilidad con backends OpenAI-compatibles que no aceptan
-        ``max_completion_tokens``. La contabilidad usa el payload original."""
+        inyecta IG_BUDGET_ESTIMATE_MAX_TOKENS (+ la cota de audio si se pide
+        salida de audio) por elección, para que la reserva sea un límite que el
+        backend aplica de verdad. El parámetro es ``injected_limit_param`` del
+        backend o, si no lo fija, IG_BUDGET_INJECTED_LIMIT_PARAM ("max_tokens"
+        por defecto; "max_completion_tokens" para modelos de razonamiento de
+        OpenAI). Si el cliente ya envía cualquiera de los dos no se inyecta
+        nada. La contabilidad usa el payload original."""
         if any(payload.get(campo) is not None for campo in ("max_tokens", "max_completion_tokens")):
             return payload
         limite = self.settings.budget_estimate_max_tokens
         if _pide_audio(payload):
             limite += self.settings.budget_estimate_audio_tokens
-        return {**payload, "max_tokens": limite}
+        parametro = backend.injected_limit_param or self.settings.budget_injected_limit_param
+        return {**payload, parametro: limite}
 
     def _estimate_embed(self, chain: list[BackendConfig], entrada: Any) -> float:
         tokens_in = estimate_embedding_tokens(entrada, chain[0].model, self._estimar)
@@ -498,7 +503,6 @@ class Gateway:
     ) -> Response:
         intentado = False
         fallos: list[Exception] = []
-        reenvio = self._payload_backend(payload)
         for backend in chain:
             permiso = self.executor.permit(backend)
             if permiso is None:
@@ -508,7 +512,10 @@ class Gateway:
             t0 = time.perf_counter()
             try:
                 resp = await self.executor.with_retries(
-                    lambda b=backend: chat_completions(self.http, b, reenvio), backend
+                    lambda b=backend: chat_completions(
+                        self.http, b, self._payload_backend(payload, b)
+                    ),
+                    backend,
                 )
                 self.executor.success(backend, permiso)
             except (httpx.TransportError, BackendHTTPError) as exc:
@@ -660,7 +667,7 @@ class Gateway:
             entregado = False  # el permiso pasa al relay al devolver el SSE
             try:
                 agen, primero = await self.stream_relay.open(
-                    self.http, backend, self._payload_backend(payload)
+                    self.http, backend, self._payload_backend(payload, backend)
                 )
             except BackendClientError as exc:
                 try:
