@@ -124,14 +124,15 @@ async def test_streaming_con_usage_nulo_estima_en_vez_de_romper(app, client, cla
         )
         r = await client.post(
             "/v1/chat/completions",
-            json=_peticion(),
+            json=_peticion(max_tokens=1),
             headers={"Authorization": f"Bearer {clave}"},
         )
     assert r.status_code == 200
     with app.state.session_factory() as session:
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
     assert fila is not None
-    assert fila.tokens_in > 0 and fila.tokens_out > 0
+    assert fila.tokens_in > 0
+    assert fila.tokens_out > 1  # "Hola mundo" estimado, no el suelo de max_tokens=1
 
 
 def _chunk(delta: dict, **extra) -> bytes:
@@ -183,7 +184,7 @@ async def test_streaming_sin_usage_cuenta_tool_calls_y_tools(app, client, clave)
             )
             r = await client.post(
                 "/v1/chat/completions",
-                json=_peticion(tools=[herramienta]),
+                json=_peticion(tools=[herramienta], max_tokens=1),
                 headers={"Authorization": f"Bearer {clave}"},
             )
         assert r.status_code == 200
@@ -209,7 +210,7 @@ async def test_streaming_sin_usage_cuenta_refusal(app, client, clave):
         )
         r = await client.post(
             "/v1/chat/completions",
-            json=_peticion(),
+            json=_peticion(max_tokens=1),
             headers={"Authorization": f"Bearer {clave}"},
         )
     assert r.status_code == 200
@@ -269,7 +270,7 @@ async def test_streaming_sin_usage_cuenta_razonamiento(app, client, clave):
             )
             r = await client.post(
                 "/v1/chat/completions",
-                json=_peticion(),
+                json=_peticion(max_tokens=1),
                 headers={"Authorization": f"Bearer {clave}"},
             )
         assert r.status_code == 200
@@ -306,7 +307,7 @@ async def test_streaming_sin_usage_cuenta_audio(app, client, clave):
             )
             r = await client.post(
                 "/v1/chat/completions",
-                json=_peticion(),
+                json=_peticion(max_tokens=1),
                 headers={"Authorization": f"Bearer {clave}"},
             )
         assert r.status_code == 200
@@ -344,7 +345,7 @@ async def test_streaming_audio_transcripcion_no_tapa_datos(app, client, clave):
         )
         r = await client.post(
             "/v1/chat/completions",
-            json=_peticion(),
+            json=_peticion(max_tokens=1),
             headers={"Authorization": f"Bearer {clave}"},
         )
     assert r.status_code == 200

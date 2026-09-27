@@ -198,13 +198,13 @@ async def test_sin_usage_reportado_se_estima_y_se_factura(app, client, clave):
             mock.post("http://backend-a.test/v1/chat/completions").mock(
                 return_value=Response(200, json=cuerpo)
             )
-            peticion = _peticion(messages=[{"role": "user", "content": f"Pregunta {i}"}])
+            peticion = _peticion(messages=[{"role": "user", "content": f"Pregunta {i}"}], max_tokens=1)
             r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
         assert r.status_code == 200
         with app.state.session_factory() as session:
             fila = session.query(Usage).order_by(Usage.id.desc()).first()
         assert fila.tokens_in > 0
-        assert fila.tokens_out > 0
+        assert fila.tokens_out > 1  # la estimación, no el suelo de max_tokens=1
         assert fila.cost_eur > 0
 
 
@@ -315,7 +315,7 @@ async def test_sin_completion_tokens_cuenta_tool_calls_generadas(app, client, cl
             mock.post("http://backend-a.test/v1/chat/completions").mock(
                 return_value=Response(200, json=cuerpo)
             )
-            peticion = _peticion(messages=[{"role": "user", "content": f"Busca {i}"}])
+            peticion = _peticion(messages=[{"role": "user", "content": f"Busca {i}"}], max_tokens=1)
             r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
         assert r.status_code == 200
         with app.state.session_factory() as session:
@@ -334,7 +334,7 @@ async def test_sin_completion_tokens_cuenta_refusal(app, client, clave):
         mock.post("http://backend-a.test/v1/chat/completions").mock(
             return_value=Response(200, json=cuerpo)
         )
-        peticion = _peticion(messages=[{"role": "user", "content": "Algo prohibido"}])
+        peticion = _peticion(messages=[{"role": "user", "content": "Algo prohibido"}], max_tokens=1)
         r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
     assert r.status_code == 200
     with app.state.session_factory() as session:
@@ -415,7 +415,7 @@ async def test_sin_completion_tokens_cuenta_razonamiento(app, client, clave):
             mock.post("http://backend-a.test/v1/chat/completions").mock(
                 return_value=Response(200, json=cuerpo)
             )
-            peticion = _peticion(messages=[{"role": "user", "content": f"Piensa {i}"}])
+            peticion = _peticion(messages=[{"role": "user", "content": f"Piensa {i}"}], max_tokens=1)
             r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
         assert r.status_code == 200
         with app.state.session_factory() as session:
@@ -444,7 +444,7 @@ async def test_sin_completion_tokens_cuenta_audio(app, client, clave):
             mock.post("http://backend-a.test/v1/chat/completions").mock(
                 return_value=Response(200, json=cuerpo)
             )
-            peticion = _peticion(messages=[{"role": "user", "content": f"Habla {i}"}])
+            peticion = _peticion(messages=[{"role": "user", "content": f"Habla {i}"}], max_tokens=1)
             r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
         assert r.status_code == 200
         with app.state.session_factory() as session:
@@ -518,7 +518,7 @@ async def test_sin_completion_tokens_audio_por_eleccion_y_maximo(app, client, cl
             mock.post("http://backend-a.test/v1/chat/completions").mock(
                 return_value=Response(200, json=cuerpo)
             )
-            peticion = _peticion(messages=[{"role": "user", "content": f"Audio {i}"}])
+            peticion = _peticion(messages=[{"role": "user", "content": f"Audio {i}"}], max_tokens=1)
             r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
         assert r.status_code == 200
         with app.state.session_factory() as session:
