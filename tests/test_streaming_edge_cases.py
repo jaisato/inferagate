@@ -218,19 +218,16 @@ def test_heuristic_ascii_ratio_is_configurable(monkeypatch):
     segura: texto de alta entropía como base64 o hashes ya no se infraestima)."""
     monkeypatch.setitem(sys.modules, "tiktoken", None)
     monkeypatch.setattr(openai_compat, "_ENCODERS", {})
-    monkeypatch.setattr(openai_compat, "_ASCII_POR_TOKEN", 1.0)
 
     alta_entropia = "q8ZrT1vXk3Lm9PwA2sYd" * 10  # 200 caracteres tipo base64
     assert openai_compat.estimate_tokens(alta_entropia, "m") == 200
 
-    openai_compat.configure_heuristic(4)
-    assert openai_compat.estimate_tokens("x" * 41, "m") == 11  # ceil(41 / 4)
-    assert openai_compat.estimate_tokens("abcd€", "m") == 4  # 1 (ASCII) + 3 (€)
-    openai_compat.configure_heuristic(2.5)
-    assert openai_compat.estimate_tokens("x" * 10, "m") == 4
+    assert openai_compat.estimate_tokens("x" * 41, "m", 4) == 11  # ceil(41 / 4)
+    assert openai_compat.estimate_tokens("abcd€", "m", 4) == 4  # 1 (ASCII) + 3 (€)
+    assert openai_compat.estimate_tokens("x" * 10, "m", 2.5) == 4
     for malo in (0, -1):
         with pytest.raises(ValueError):
-            openai_compat.configure_heuristic(malo)
+            openai_compat.validate_ascii_ratio(malo)
 
 
 def test_heuristic_ratio_setting_must_be_positive():
@@ -310,8 +307,40 @@ def test_razon_ascii_limites_validos():
 
 
 @pytest.mark.parametrize("malo", [float("inf"), float("-inf"), float("nan"), 101, 0])
-def test_configure_heuristic_rechaza_no_finitos(monkeypatch, malo):
-    monkeypatch.setattr(openai_compat, "_ASCII_POR_TOKEN", 1.0)
+def test_validate_ascii_ratio_rechaza_no_finitos(malo):
     with pytest.raises(ValueError):
-        openai_compat.configure_heuristic(malo)
-    assert openai_compat._ASCII_POR_TOKEN == 1.0
+        openai_compat.validate_ascii_ratio(malo)
+    assert openai_compat.validate_ascii_ratio(4) == 4.0
+
+
+def test_razon_ascii_por_gateway_sin_estado_global(tmp_path, monkeypatch):
+    """Dos apps en el mismo proceso con razones 1 y 100: cada una estima con la
+    suya, sea cual sea el orden de creación (antes era un global compartido)."""
+    import yaml
+
+    from inferagate.app import create_app
+    from inferagate.settings import Settings
+    from tests.conftest import MODELS_TEST, PRICES_TEST, DummyRedis
+
+    monkeypatch.setitem(sys.modules, "tiktoken", None)
+    monkeypatch.setattr(openai_compat, "_ENCODERS", {})
+    (tmp_path / "models.yaml").write_text(yaml.safe_dump(MODELS_TEST), encoding="utf-8")
+    (tmp_path / "prices.yaml").write_text(yaml.safe_dump(PRICES_TEST), encoding="utf-8")
+
+    def _app(nombre: str, razon: float):
+        ajustes = Settings(
+            database_url=f"sqlite:///{tmp_path}/{nombre}.db",
+            db_auto_create=True,
+            models_config_path=str(tmp_path / "models.yaml"),
+            prices_config_path=str(tmp_path / "prices.yaml"),
+            semantic_cache_enabled=False,
+            budget_heuristic_ascii_chars_per_token=razon,
+        )
+        return create_app(ajustes, redis_client=DummyRedis())
+
+    texto = "x" * 400
+    for orden in ((1.0, 100.0), (100.0, 1.0)):
+        apps = {razon: _app(f"app{i}-{razon}", razon) for i, razon in enumerate(orden)}
+        for razon, app in apps.items():
+            estimado = app.state.gateway._estimar(texto, "modelo-desconocido")
+            assert estimado == 400 // int(razon), (orden, razon)

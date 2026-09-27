@@ -12,11 +12,13 @@ de llamar al backend) y `StreamRelay` (reenvío SSE con contabilidad).
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import math
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -144,11 +146,24 @@ def _encoder(modelo: str):
         return _ENCODERS[modelo]
 
 
-def estimate_tokens(text: str, model: str) -> int:
+RAZON_ASCII_POR_DEFECTO = 1.0  # un token por byte: la cota segura
+
+
+def validate_ascii_ratio(ascii_chars_per_token: float) -> float:
+    """Valida la razón caracteres ASCII/token: finita y en (0, 100]."""
+    if not (math.isfinite(ascii_chars_per_token) and 0 < ascii_chars_per_token <= 100):
+        raise ValueError("ascii_chars_per_token debe ser finito y estar en (0, 100]")
+    return float(ascii_chars_per_token)
+
+
+def estimate_tokens(
+    text: str, model: str, ascii_chars_per_token: float = RAZON_ASCII_POR_DEFECTO
+) -> int:
     """Tokens del texto cuando el backend no reporta usage.
 
     Usa tiktoken si está instalado y conoce el modelo; si no, la heurística
-    :func:`heuristic_tokens`.
+    :func:`heuristic_tokens` con la razón ASCII indicada (cada gateway pasa la
+    suya, sin estado global).
     """
     encoder = _encoder(model)
     if encoder is not None:
@@ -159,29 +174,18 @@ def estimate_tokens(text: str, model: str) -> int:
             return max(1, len(encoder.encode(text, disallowed_special=())))
         except Exception:  # noqa: BLE001 - estimar nunca debe romper la petición
             logger.warning("tiktoken no pudo tokenizar; se usa la heurística")
-    return heuristic_tokens(text)
+    return heuristic_tokens(text, ascii_chars_per_token)
 
 
-# Caracteres ASCII por token de la heurística (IG_BUDGET_HEURISTIC_ASCII_CHARS_PER_TOKEN).
-# El gateway la fija al arrancar; 1.0 = un token por byte, la cota segura.
-_ASCII_POR_TOKEN = 1.0
-
-
-def configure_heuristic(ascii_chars_per_token: float) -> None:
-    """Fija la razón caracteres ASCII/token de :func:`heuristic_tokens`."""
-    global _ASCII_POR_TOKEN
-    if not (math.isfinite(ascii_chars_per_token) and 0 < ascii_chars_per_token <= 100):
-        raise ValueError("ascii_chars_per_token debe ser finito y estar en (0, 100]")
-    _ASCII_POR_TOKEN = float(ascii_chars_per_token)
-
-
-def heuristic_tokens(text: str) -> int:
+def heuristic_tokens(
+    text: str, ascii_chars_per_token: float = RAZON_ASCII_POR_DEFECTO
+) -> int:
     """Estimación sin tokenizador (tiktoken ausente o modelo desconocido).
 
     Sobreestima a propósito: un BPE a nivel de byte nunca necesita más tokens
     que bytes, así que por defecto cuenta un token por byte UTF-8. El ASCII
-    usa la razón configurable IG_BUDGET_HEURISTIC_ASCII_CHARS_PER_TOKEN (1.0 =
-    un token por carácter; ≈4 es lo típico en inglés, pero texto de alta
+    usa ``ascii_chars_per_token`` (IG_BUDGET_HEURISTIC_ASCII_CHARS_PER_TOKEN;
+    1.0 = un token por carácter; ≈4 es lo típico en inglés, pero texto de alta
     entropía como base64, hashes o código minificado lo infraestimaba). Lo no
     ASCII (CJK, emoji...) siempre cuenta un token por byte UTF-8.
     ``surrogatepass`` evita que un surrogate suelto lance.
@@ -193,7 +197,7 @@ def heuristic_tokens(text: str) -> int:
             ascii_ += 1
         else:
             bytes_no_ascii += len(c.encode("utf-8", "surrogatepass"))
-    return max(1, math.ceil(ascii_ / _ASCII_POR_TOKEN) + bytes_no_ascii)
+    return max(1, math.ceil(ascii_ / ascii_chars_per_token) + bytes_no_ascii)
 
 
 def _ids_de_tokens(valor: Any) -> bool:
@@ -202,7 +206,9 @@ def _ids_de_tokens(valor: Any) -> bool:
     )
 
 
-def estimate_embedding_tokens(entrada: Any, model: str) -> int:
+def estimate_embedding_tokens(
+    entrada: Any, model: str, estimador: Callable[[str, str], int] = estimate_tokens
+) -> int:
     """Tokens de la entrada de /v1/embeddings cuando el backend no reporta usage.
 
     La entrada puede venir ya tokenizada (lista de IDs o lista de listas de
@@ -221,7 +227,7 @@ def estimate_embedding_tokens(entrada: Any, model: str) -> int:
             textos.append(str(elemento))
     if not textos:
         return max(1, ids)
-    return ids + estimate_tokens(" ".join(textos), model)
+    return ids + estimador(" ".join(textos), model)
 
 
 class Gateway:
@@ -255,12 +261,19 @@ class Gateway:
             settings.retry_backoff_base,
             settings.retry_after_max_seconds,
         )
-        configure_heuristic(settings.budget_heuristic_ascii_chars_per_token)
+        # Estimador propio de este gateway: la razón ASCII viaja con él (sin
+        # estado global), así dos apps en un proceso no se pisan.
+        self._estimar: Callable[[str, str], int] = functools.partial(
+            estimate_tokens,
+            ascii_chars_per_token=validate_ascii_ratio(
+                settings.budget_heuristic_ascii_chars_per_token
+            ),
+        )
         self.stream_relay = StreamRelay(
             self.executor,
             self.usage,
             pricebook,
-            estimate_tokens,
+            self._estimar,
         )
 
     # ------------------------------------------------------------------ utils
@@ -292,7 +305,7 @@ class Gateway:
             mensajes,
             payload,
             chain[0].model,
-            estimate_tokens,
+            self._estimar,
             self._cotas(),
         )
         tokens_out = self._reserved_output_tokens(payload)
@@ -329,7 +342,7 @@ class Gateway:
         return tokens_out * _entero(payload.get("n"), 1)
 
     def _estimate_embed(self, chain: list[BackendConfig], entrada: Any) -> float:
-        tokens_in = estimate_embedding_tokens(entrada, chain[0].model)
+        tokens_in = estimate_embedding_tokens(entrada, chain[0].model, self._estimar)
         return max(self.pricebook.cost_eur(b.model, tokens_in, 0) for b in chain)
 
     async def _reservar(self, auth: AuthContext, estimacion: float) -> Reservation:
@@ -490,7 +503,7 @@ class Gateway:
                     mensajes_originales or payload.get("messages"),
                     payload,
                     backend.model,
-                    estimate_tokens,
+                    self._estimar,
                     self._cotas(),
                 )
             tokens_out = reported_tokens(uso, "completion_tokens")
@@ -503,7 +516,7 @@ class Gateway:
                 # Sin completion_tokens el razonamiento oculto es invisible:
                 # nunca por debajo de la salida reservada.
                 tokens_out = max(
-                    salida.tokens(backend.model, estimate_tokens),
+                    salida.tokens(backend.model, self._estimar),
                     self._reserved_output_tokens(payload),
                 )
             coste = self.pricebook.cost_eur(backend.model, tokens_in, tokens_out)
@@ -754,7 +767,7 @@ class Gateway:
             tokens_in = reported_tokens(uso, "prompt_tokens")
             if tokens_in is None:
                 entrada = entrada_original if entrada_original is not None else payload.get("input")
-                tokens_in = estimate_embedding_tokens(entrada, backend.model)
+                tokens_in = estimate_embedding_tokens(entrada, backend.model, self._estimar)
             coste = self.pricebook.cost_eur(backend.model, tokens_in, 0)
             self.usage.observe(
                 alias,
