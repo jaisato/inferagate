@@ -211,7 +211,13 @@ class Gateway:
             settings.retry_backoff_base,
             settings.retry_after_max_seconds,
         )
-        self.stream_relay = StreamRelay(self.executor, self.usage, pricebook, estimate_tokens)
+        self.stream_relay = StreamRelay(
+            self.executor,
+            self.usage,
+            pricebook,
+            estimate_tokens,
+            settings.budget_estimate_file_ref_tokens,
+        )
 
     # ------------------------------------------------------------------ utils
 
@@ -238,7 +244,13 @@ class Gateway:
     ) -> float:
         """Cota superior del coste de un chat en el backend más caro de la cadena:
         tokens de entrada estimados × max_tokens de salida."""
-        tokens_in = estimate_prompt_tokens(mensajes, payload, chain[0].model, estimate_tokens)
+        tokens_in = estimate_prompt_tokens(
+            mensajes,
+            payload,
+            chain[0].model,
+            estimate_tokens,
+            self.settings.budget_estimate_file_ref_tokens,
+        )
         limite = payload.get("max_completion_tokens")
         if limite is None:
             limite = payload.get("max_tokens")
@@ -409,6 +421,7 @@ class Gateway:
                     payload,
                     backend.model,
                     estimate_tokens,
+                    self.settings.budget_estimate_file_ref_tokens,
                 )
             tokens_out = reported_tokens(uso, "completion_tokens")
             if tokens_out is None:

@@ -459,6 +459,10 @@ async def test_sin_prompt_tokens_imagen_en_data_uri_no_tokeniza_base64(app, clie
 
     from inferagate.api.usage import TOKENS_IMAGEN_HIGH, TOKENS_IMAGEN_LOW
 
+    # Cota de high/auto: lado corto ≤ 768 px (2 teselas) × lado largo ≤ 2048 px
+    # (4 teselas) = 8 teselas → 85 + 170 × 8 (p. ej. 2048×768 cuesta eso).
+    assert TOKENS_IMAGEN_HIGH == 1445
+
     imagen = "data:image/png;base64," + base64.b64encode(b"\x89PNG" * 50_000).decode()
     nulo = chat_response()
     nulo["usage"] = {"prompt_tokens": None, "completion_tokens": 3}
@@ -520,3 +524,44 @@ async def test_sin_completion_tokens_audio_por_eleccion_y_maximo(app, client, cl
         with app.state.session_factory() as session:
             fila = session.query(Usage).order_by(Usage.id.desc()).first()
         assert fila.tokens_out >= por_bytes, i
+
+
+async def test_sin_prompt_tokens_ficheros_en_linea_y_por_referencia(app, client, clave, monkeypatch):
+    """`file` con `file_data` cuenta bytes decodificados / 4 (con mínimo); con
+    solo `file_id` (tamaño desconocido) una constante configurable."""
+    import base64
+
+    from inferagate.api.usage import TOKENS_FICHERO_MIN
+
+    monkeypatch.setattr(app.state.gateway.settings, "budget_estimate_file_ref_tokens", 5000)
+    pdf = "data:application/pdf;base64," + base64.b64encode(b"%PDF" * 10_000).decode()
+    diminuto = "data:application/pdf;base64," + base64.b64encode(b"%PDF").decode()
+    casos = [
+        ({"file_data": pdf, "filename": "a.pdf"}, 40_000 // 4, 40_000 // 4 + 60),
+        ({"file_data": diminuto, "filename": "b.pdf"}, TOKENS_FICHERO_MIN,
+         TOKENS_FICHERO_MIN + 60),
+        ({"file_id": "file-abc123"}, 5000, 5000 + 60),
+    ]
+    nulo = chat_response()
+    nulo["usage"] = {"prompt_tokens": None, "completion_tokens": 3}
+    for i, (fichero, minimo, maximo) in enumerate(casos):
+        mensajes = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": f"Resume el documento {i}"},
+                    {"type": "file", "file": fichero},
+                ],
+            }
+        ]
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("http://backend-a.test/v1/chat/completions").mock(
+                return_value=Response(200, json=nulo)
+            )
+            r = await client.post(
+                "/v1/chat/completions", json=_peticion(messages=mensajes), headers=_headers(clave)
+            )
+        assert r.status_code == 200
+        with app.state.session_factory() as session:
+            fila = session.query(Usage).order_by(Usage.id.desc()).first()
+        assert minimo <= fila.tokens_in <= maximo, fichero.keys()

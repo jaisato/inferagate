@@ -46,11 +46,20 @@ _CAMPOS_PROMPT = ("tools", "functions", "tool_choice", "function_call", "respons
 
 
 # Partes no textuales del prompt: nunca se tokeniza su base64 (una imagen en
-# data: URI de 1 MB daba cientos de miles de tokens). Imágenes con la regla de
-# OpenAI: 85 tokens en `detail: low`; en high/auto, cota de 85 + 170 × 6
-# teselas (512 px) = 1105. Audio y demás binarios, por bytes.
+# data: URI de 1 MB daba cientos de miles de tokens).
+# Imágenes, regla de OpenAI: `detail: low` = 85 tokens. En high/auto la imagen
+# se ajusta a 2048×2048 y luego su lado corto a 768 px, y cada tesela de
+# 512 px cuesta 170: el lado corto (≤ 768) da como mucho 2 teselas y el largo
+# (≤ 2048) 4, así que el máximo es 2 × 4 = 8 teselas → 85 + 170 × 8 = 1445.
 TOKENS_IMAGEN_LOW = 85
-TOKENS_IMAGEN_HIGH = 1105
+TOKENS_IMAGEN_HIGH = 85 + 170 * 8
+# Ficheros (`file`): con `file_data` en línea, bytes decodificados / 4 (como
+# si fuera texto: cota holgada para PDFs) con un mínimo; con solo `file_id`
+# no se conoce el tamaño y se usa una constante conservadora configurable
+# (IG_BUDGET_ESTIMATE_FILE_REF_TOKENS).
+FICHERO_BYTES_POR_TOKEN = 4
+TOKENS_FICHERO_MIN = 256
+TOKENS_FICHERO_REF = 8000
 # Audio/binarios: cota conservadora de ~200 bytes por token (≈20 tokens/s a
 # 32 kbps; con PCM sobreestima, nunca factura 0).
 AUDIO_BYTES_POR_TOKEN = 200
@@ -61,9 +70,27 @@ def _tokens_por_bytes(caracteres_base64: int) -> int:
     return max(1, -(-(caracteres_base64 * 3 // 4) // AUDIO_BYTES_POR_TOKEN))
 
 
-def _parte_no_textual(parte: dict[str, Any]) -> int:
+def _base64_de(valor: str) -> str:
+    """Carga base64 de un data: URI (o el valor tal cual si no lo es)."""
+    return valor.split(",", 1)[1] if valor.startswith("data:") and "," in valor else valor
+
+
+def _parte_fichero(parte: dict[str, Any], tokens_ref: int) -> int:
+    fichero = parte.get("file")
+    if not isinstance(fichero, dict):
+        return tokens_ref
+    datos = fichero.get("file_data")
+    if isinstance(datos, str) and datos:
+        bytes_ = len(_base64_de(datos)) * 3 // 4
+        return max(TOKENS_FICHERO_MIN, -(-bytes_ // FICHERO_BYTES_POR_TOKEN))
+    return tokens_ref  # referencia opaca (file_id): tamaño desconocido
+
+
+def _parte_no_textual(parte: dict[str, Any], tokens_fichero_ref: int) -> int:
     """Tokens fijos/por bytes de una parte de contenido que no es texto."""
     tipo = parte.get("type")
+    if tipo == "file":
+        return _parte_fichero(parte, tokens_fichero_ref)
     if tipo == "image_url":
         imagen = parte.get("image_url")
         detalle = imagen.get("detail") if isinstance(imagen, dict) else None
@@ -72,12 +99,12 @@ def _parte_no_textual(parte: dict[str, Any]) -> int:
         audio = parte.get("input_audio")
         datos = audio.get("data") if isinstance(audio, dict) else None
         return _tokens_por_bytes(len(datos)) if isinstance(datos, str) else 1
-    # Otros tipos (file, ...): por bytes de su carga serializada.
+    # Otros tipos: por bytes de su carga serializada.
     carga = parte.get(tipo) if isinstance(tipo, str) else None
     return _tokens_por_bytes(len(_texto(parte if carga is None else carga)))
 
 
-def _contenido(valor: Any) -> tuple[str, int]:
+def _contenido(valor: Any, tokens_fichero_ref: int) -> tuple[str, int]:
     """(texto a tokenizar, tokens fijos) de un ``content`` str o lista de partes."""
     if not isinstance(valor, list):
         return _texto(valor), 0
@@ -89,13 +116,15 @@ def _contenido(valor: Any) -> tuple[str, int]:
         elif isinstance(parte, dict) and parte.get("type") == "text":
             textos.append(_texto(parte.get("text")))
         elif isinstance(parte, dict):
-            fijos += _parte_no_textual(parte)
+            fijos += _parte_no_textual(parte, tokens_fichero_ref)
         else:
             textos.append(_texto(parte))
     return " ".join(t for t in textos if t), fijos
 
 
-def _prompt(mensajes: Any, payload: dict[str, Any] | None = None) -> tuple[str, int]:
+def _prompt(
+    mensajes: Any, payload: dict[str, Any] | None, tokens_fichero_ref: int
+) -> tuple[str, int]:
     """Entrada facturable cuando no hay ``prompt_tokens``: (texto, tokens fijos).
 
     Además del ``content`` de cada mensaje cuenta lo que también ocupa prompt:
@@ -112,7 +141,7 @@ def _prompt(mensajes: Any, payload: dict[str, Any] | None = None) -> tuple[str, 
             continue
         for campo in ("role", "content", "name", "tool_call_id", "tool_calls", "function_call"):
             if campo == "content":
-                texto, extra = _contenido(m.get(campo))
+                texto, extra = _contenido(m.get(campo), tokens_fichero_ref)
                 fijos += extra
             else:
                 texto = _texto(m.get(campo))
@@ -138,13 +167,15 @@ def estimate_prompt_tokens(
     payload: dict[str, Any] | None,
     model: str,
     estimador: Callable[[str, str], int],
+    tokens_fichero_ref: int = TOKENS_FICHERO_REF,
 ) -> int:
     """Tokens de entrada estimados de un chat: texto facturable + enmarcado.
 
     Una sola fórmula para la reserva de presupuesto y para la liquidación sin
-    ``prompt_tokens`` (no streaming y streaming).
+    ``prompt_tokens`` (no streaming y streaming). ``tokens_fichero_ref`` es lo
+    que cuenta cada fichero referenciado solo por ``file_id``.
     """
-    texto, fijos = _prompt(mensajes, payload)
+    texto, fijos = _prompt(mensajes, payload, tokens_fichero_ref)
     n = sum(1 for m in mensajes or [] if isinstance(m, dict))
     contenido = estimador(texto, model) if texto else 0
     return contenido + fijos + n * TOKENS_POR_MENSAJE + TOKENS_CEBADO_RESPUESTA

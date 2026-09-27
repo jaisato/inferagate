@@ -20,6 +20,7 @@ from sse_starlette.sse import EventSourceResponse
 
 from inferagate.api.execution import BackendExecutor
 from inferagate.api.usage import (
+    TOKENS_FICHERO_REF,
     CompletionEstimate,
     UsageRecorder,
     estimate_prompt_tokens,
@@ -62,11 +63,13 @@ class StreamRelay:
         usage: UsageRecorder,
         pricebook,
         estimador: Callable[[str, str], int],
+        tokens_fichero_ref: int = TOKENS_FICHERO_REF,
     ) -> None:
         self.executor = executor
         self.usage = usage
         self.pricebook = pricebook
         self._estimar = estimador  # estimate_tokens(text, model) del gateway
+        self._tokens_fichero_ref = tokens_fichero_ref
 
     async def open(
         self, http: httpx.AsyncClient, backend: BackendConfig, payload: dict[str, Any]
@@ -157,7 +160,11 @@ class StreamRelay:
             tokens_in = reported_tokens(uso, "prompt_tokens")
             if tokens_in is None:
                 tokens_in = estimate_prompt_tokens(
-                    mensajes_originales, payload, backend.model, self._estimar
+                    mensajes_originales,
+                    payload,
+                    backend.model,
+                    self._estimar,
+                    self._tokens_fichero_ref,
                 )
             tokens_out = reported_tokens(uso, "completion_tokens")
             if tokens_out is None:
