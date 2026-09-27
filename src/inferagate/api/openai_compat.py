@@ -26,7 +26,12 @@ from fastapi.responses import JSONResponse, Response
 
 from inferagate.api.execution import BackendExecutor
 from inferagate.api.streaming import GuardedStreamResponse, StreamRelay
-from inferagate.api.usage import UsageRecorder, reported_tokens
+from inferagate.api.usage import (
+    UsageRecorder,
+    completion_text,
+    prompt_text,
+    reported_tokens,
+)
 from inferagate.auth.budget import BudgetExceeded, BudgetLedger, Reservation
 from inferagate.auth.middleware import AuthContext
 from inferagate.cache.exact import build_key, should_cache
@@ -205,7 +210,7 @@ class Gateway:
         self, chain: list[BackendConfig], payload: dict[str, Any], mensajes: list[dict[str, Any]]
     ) -> float:
         """Coste estimado de un chat: tokens de entrada reales × max_tokens de salida."""
-        texto = " ".join(str(m.get("content", "")) for m in mensajes if isinstance(m, dict))
+        texto = prompt_text(mensajes, payload)
         limite = payload.get("max_completion_tokens")
         if limite is None:
             limite = payload.get("max_tokens")
@@ -371,16 +376,14 @@ class Gateway:
             # dejaba esas peticiones gratis y fuera del presupuesto.
             tokens_in = reported_tokens(uso, "prompt_tokens")
             if tokens_in is None:
-                texto_entrada = " ".join(
-                    str(m.get("content", ""))
-                    for m in (mensajes_originales or payload.get("messages") or [])
-                    if isinstance(m, dict)
+                texto_entrada = prompt_text(
+                    mensajes_originales or payload.get("messages"), payload
                 )
                 tokens_in = estimate_tokens(texto_entrada, backend.model)
             tokens_out = reported_tokens(uso, "completion_tokens")
             if tokens_out is None:
                 texto_salida = "".join(
-                    str((c.get("message") or {}).get("content") or "")
+                    completion_text(c.get("message"))
                     for c in (data.get("choices") or [] if isinstance(data, dict) else [])
                     if isinstance(c, dict)
                 )
@@ -516,7 +519,7 @@ class Gateway:
 
                 generador = self.stream_relay.relay(
                     alias, backend, ab_group, auth, agen, primero, t0, mensajes_originales,
-                    permiso, reserva,
+                    permiso, reserva, payload,
                 )
 
                 def _cerrar(b: BackendConfig = backend, p: BreakerPermit = permiso) -> None:

@@ -19,7 +19,7 @@ import httpx
 from sse_starlette.sse import EventSourceResponse
 
 from inferagate.api.execution import BackendExecutor
-from inferagate.api.usage import UsageRecorder, reported_tokens
+from inferagate.api.usage import UsageRecorder, completion_text, prompt_text, reported_tokens
 from inferagate.auth.budget import Reservation
 from inferagate.auth.middleware import AuthContext
 from inferagate.config import BackendConfig
@@ -90,6 +90,7 @@ class StreamRelay:
         mensajes_originales: list[dict[str, Any]],
         permiso: BreakerPermit,
         reserva: Reservation,
+        payload: dict[str, Any] | None = None,
     ):
         """Reenvía los chunks SSE tal cual, acumulando usage/telemetría.
 
@@ -114,10 +115,11 @@ class StreamRelay:
             if isinstance(data.get("usage"), dict):
                 uso = data["usage"]
             for eleccion in data.get("choices") or []:
-                delta = eleccion.get("delta") or {}
-                contenido = delta.get("content")
-                if isinstance(contenido, str):
-                    partes_out.append(contenido)
+                # Contenido y fragmentos de tool_calls/function_call (nombre y
+                # argumentos): una respuesta solo de tools no trae `content`.
+                texto = completion_text(eleccion.get("delta"))
+                if texto:
+                    partes_out.append(texto)
 
         try:
             _procesar(primero)
@@ -150,10 +152,7 @@ class StreamRelay:
             # ni reventar el `finally` con un int(None).
             tokens_in = reported_tokens(uso, "prompt_tokens")
             if tokens_in is None:
-                texto_entrada = " ".join(
-                    str(m.get("content", "")) for m in mensajes_originales
-                    if isinstance(m, dict)
-                )
+                texto_entrada = prompt_text(mensajes_originales, payload)
                 tokens_in = self._estimar(texto_entrada, backend.model)
             tokens_out = reported_tokens(uso, "completion_tokens")
             if tokens_out is None:

@@ -227,3 +227,98 @@ async def test_embeddings_sin_usage_se_estima(app, client, clave):
     with app.state.session_factory() as session:
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
     assert fila.tokens_in > 0
+
+
+_TOOL_GRANDE = {
+    "type": "function",
+    "function": {
+        "name": "buscar_boletin",
+        "description": "Busca disposiciones en el boletín oficial por texto y fechas. " * 10,
+        "parameters": {
+            "type": "object",
+            "properties": {
+                f"campo_{i}": {"type": "string", "description": f"Filtro número {i} " * 5}
+                for i in range(20)
+            },
+        },
+    },
+}
+
+
+async def test_sin_prompt_tokens_la_estimacion_incluye_tools(app, client, clave):
+    """Las definiciones de `tools` (JSON Schema) también son prompt facturable,
+    igual que los `tool_calls` previos del asistente y la salida de las tools."""
+    nulo = chat_response()
+    nulo["usage"] = {"prompt_tokens": None, "completion_tokens": 3}
+    mensajes = [{"role": "user", "content": "Busca la ley"}]
+    con_historial = mensajes + [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "buscar_boletin", "arguments": '{"q": "ley"}' * 40},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "resultado " * 100},
+    ]
+    filas = []
+    for peticion in (
+        _peticion(messages=mensajes),
+        _peticion(messages=mensajes, tools=[_TOOL_GRANDE]),
+        _peticion(messages=con_historial),
+    ):
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("http://backend-a.test/v1/chat/completions").mock(
+                return_value=Response(200, json=nulo)
+            )
+            r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
+        assert r.status_code == 200
+        with app.state.session_factory() as session:
+            filas.append(session.query(Usage).order_by(Usage.id.desc()).first())
+    base, con_tools, con_historial_tools = filas
+    # Cotas holgadas: valen con tiktoken o con la heurística de 4 chars/token.
+    esquema = len(json.dumps(_TOOL_GRANDE, ensure_ascii=False)) // 8
+    assert con_tools.tokens_in >= base.tokens_in + esquema
+    assert con_historial_tools.tokens_in >= base.tokens_in + 150
+
+
+async def test_sin_completion_tokens_cuenta_tool_calls_generadas(app, client, clave):
+    """Respuesta solo de tool calls (`content: null`): los argumentos generados
+    se facturaban como 0 tokens de salida."""
+    argumentos = json.dumps({"q": "real decreto " * 60})
+    for i, mensaje in enumerate((
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "buscar_boletin", "arguments": argumentos},
+                }
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": None,
+            "function_call": {"name": "buscar_boletin", "arguments": argumentos},
+        },
+    )):
+        cuerpo = chat_response()
+        cuerpo["choices"][0]["message"] = mensaje
+        cuerpo["usage"] = {"prompt_tokens": 10, "completion_tokens": None}
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("http://backend-a.test/v1/chat/completions").mock(
+                return_value=Response(200, json=cuerpo)
+            )
+            peticion = _peticion(messages=[{"role": "user", "content": f"Busca {i}"}])
+            r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
+        assert r.status_code == 200
+        with app.state.session_factory() as session:
+            fila = session.query(Usage).order_by(Usage.id.desc()).first()
+        # Cota holgada: vale con tiktoken o con la heurística de 4 chars/token.
+        assert fila.tokens_out >= len(argumentos) // 8

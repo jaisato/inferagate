@@ -3,6 +3,7 @@ de presupuesto y fila en la tabla usage (en threadpool, sin bloquear el loop).""
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from anyio import to_thread
@@ -27,6 +28,71 @@ def reported_tokens(uso: Any, campo: str) -> int | None:
     if isinstance(valor, bool) or not isinstance(valor, int | float):
         return None
     return int(valor) if valor >= 0 else None
+
+
+def _texto(valor: Any) -> str:
+    """Texto facturable de un campo: tal cual si es str, JSON si es estructura."""
+    if valor is None:
+        return ""
+    if isinstance(valor, str):
+        return valor
+    return json.dumps(valor, ensure_ascii=False)
+
+
+# Campos de primer nivel que el backend inyecta en el prompt (definiciones de
+# herramientas con sus JSON Schema, formato de respuesta forzado...).
+_CAMPOS_PROMPT = ("tools", "functions", "tool_choice", "function_call", "response_format")
+
+
+def prompt_text(mensajes: Any, payload: dict[str, Any] | None = None) -> str:
+    """Texto de entrada para estimar tokens cuando no hay ``prompt_tokens``.
+
+    Además del ``content`` de cada mensaje cuenta lo que también ocupa prompt:
+    ``tool_calls``/``function_call`` de los mensajes del asistente, ``name`` y
+    las definiciones de herramientas del payload. Solo contar ``content``
+    infraestimaba (y liberaba casi toda la reserva de) peticiones con tools.
+    """
+    partes: list[str] = []
+    for m in mensajes or []:
+        if not isinstance(m, dict):
+            continue
+        for campo in ("content", "name", "tool_calls", "function_call"):
+            texto = _texto(m.get(campo))
+            if texto:
+                partes.append(texto)
+    for campo in _CAMPOS_PROMPT:
+        texto = _texto((payload or {}).get(campo))
+        if texto:
+            partes.append(texto)
+    return " ".join(partes)
+
+
+def _llamadas_texto(fuente: dict[str, Any]) -> list[str]:
+    """Nombre y argumentos de ``tool_calls`` y del legado ``function_call``."""
+    partes: list[str] = []
+    funciones = [
+        c.get("function") for c in fuente.get("tool_calls") or [] if isinstance(c, dict)
+    ]
+    funciones.append(fuente.get("function_call"))
+    for f in funciones:
+        if isinstance(f, dict):
+            for campo in ("name", "arguments"):
+                if isinstance(f.get(campo), str):
+                    partes.append(f[campo])
+    return partes
+
+
+def completion_text(mensaje: Any) -> str:
+    """Texto generado de un ``message`` (o ``delta``): contenido + llamadas a tools.
+
+    Una respuesta solo de tool calls trae ``content: null``; sin contar el
+    nombre y los argumentos generados se facturaban 0 tokens de salida.
+    """
+    if not isinstance(mensaje, dict):
+        return ""
+    contenido = mensaje.get("content")
+    partes = [contenido] if isinstance(contenido, str) else []
+    return "".join(partes + _llamadas_texto(mensaje))
 
 
 class UsageRecorder:

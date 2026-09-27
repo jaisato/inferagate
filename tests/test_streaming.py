@@ -132,3 +132,63 @@ async def test_streaming_con_usage_nulo_estima_en_vez_de_romper(app, client, cla
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
     assert fila is not None
     assert fila.tokens_in > 0 and fila.tokens_out > 0
+
+
+def _chunk(delta: dict, **extra) -> bytes:
+    cuerpo = {
+        "id": "c1",
+        "object": "chat.completion.chunk",
+        "model": "model-a",
+        "choices": [{"index": 0, "delta": delta}],
+        **extra,
+    }
+    return b"data: " + json.dumps(cuerpo).encode() + b"\n\n"
+
+
+async def test_streaming_sin_usage_cuenta_tool_calls_y_tools(app, client, clave):
+    """Stream solo de tool calls con usage nulo: se acumulaba solo
+    `delta.content` (salida 0) y la entrada ignoraba las definiciones de tools."""
+    trozo = '{"q": "' + "real decreto " * 30
+    usage_nulo = {"usage": {"prompt_tokens": None, "completion_tokens": None}}
+    variantes = {
+        "tool_calls": [
+            _chunk({"role": "assistant", "content": None, "tool_calls": [
+                {"index": 0, "id": "call_1", "type": "function",
+                 "function": {"name": "buscar_boletin", "arguments": ""}}]}),
+            _chunk({"tool_calls": [{"index": 0, "function": {"arguments": trozo}}]}),
+            _chunk({"tool_calls": [{"index": 0, "function": {"arguments": trozo + '"}'}}]}),
+        ],
+        "function_call": [
+            _chunk({"role": "assistant", "content": None,
+                    "function_call": {"name": "buscar_boletin", "arguments": ""}}),
+            _chunk({"function_call": {"arguments": trozo}}),
+            _chunk({"function_call": {"arguments": trozo + '"}'}}),
+        ],
+    }
+    herramienta = {
+        "type": "function",
+        "function": {
+            "name": "buscar_boletin",
+            "description": "Busca disposiciones en el boletín oficial. " * 20,
+            "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+        },
+    }
+    for chunks in variantes.values():
+        cuerpo = b"".join(chunks) + _chunk({}, **usage_nulo) + b"data: [DONE]\n\n"
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("http://backend-a.test/v1/chat/completions").mock(
+                return_value=Response(
+                    200, content=cuerpo, headers={"content-type": "text/event-stream"}
+                )
+            )
+            r = await client.post(
+                "/v1/chat/completions",
+                json=_peticion(tools=[herramienta]),
+                headers={"Authorization": f"Bearer {clave}"},
+            )
+        assert r.status_code == 200
+        with app.state.session_factory() as session:
+            fila = session.query(Usage).order_by(Usage.id.desc()).first()
+        # Cotas holgadas: valen con tiktoken o con la heurística de 4 chars/token.
+        assert fila.tokens_out >= (2 * len(trozo)) // 8
+        assert fila.tokens_in >= len(json.dumps(herramienta, ensure_ascii=False)) // 8
