@@ -306,6 +306,54 @@ def test_razon_ascii_limites_validos():
     assert Settings(budget_heuristic_ascii_chars_per_token=0.5).budget_heuristic_ascii_chars_per_token == 0.5
 
 
+@pytest.mark.parametrize("malo", [5e-324, 1e-10, 0.09])
+def test_razon_ascii_diminuta_rechazada(monkeypatch, malo):
+    """5e-324 pasaba `gt=0`: ascii / razón = inf y math.ceil lanzaba OverflowError
+    (500). El mínimo práctico es 0.1 (1.0 ya es un token por byte)."""
+    from pydantic import ValidationError
+
+    from inferagate.settings import Settings
+
+    with pytest.raises(ValidationError):
+        Settings(budget_heuristic_ascii_chars_per_token=malo)
+    monkeypatch.setenv("IG_BUDGET_HEURISTIC_ASCII_CHARS_PER_TOKEN", repr(malo))
+    with pytest.raises(ValidationError):
+        Settings()
+    with pytest.raises(ValueError):
+        openai_compat.validate_ascii_ratio(malo)
+
+
+def test_razon_ascii_minima_estima_finito(monkeypatch):
+    from inferagate.settings import Settings
+
+    monkeypatch.setitem(sys.modules, "tiktoken", None)
+    monkeypatch.setattr(openai_compat, "_ENCODERS", {})
+    assert Settings(budget_heuristic_ascii_chars_per_token=0.1).budget_heuristic_ascii_chars_per_token == 0.1
+    razon = openai_compat.validate_ascii_ratio(0.1)
+    assert openai_compat.estimate_tokens("x" * 100_000, "m", razon) == 1_000_000
+
+
+@pytest.mark.parametrize(
+    "campo",
+    [
+        "budget_estimate_max_tokens",
+        "budget_estimate_file_ref_tokens",
+        "budget_estimate_audio_tokens",
+        "budget_estimate_image_tokens",
+    ],
+)
+def test_cotas_enteras_con_limite_superior(campo):
+    """10**400 en una cota desbordaba el coste en float (OverflowError → 500)."""
+    from pydantic import ValidationError
+
+    from inferagate.settings import MAX_TOKENS_COTA, Settings
+
+    assert getattr(Settings(**{campo: MAX_TOKENS_COTA}), campo) == MAX_TOKENS_COTA
+    for malo in (MAX_TOKENS_COTA + 1, 10**400):
+        with pytest.raises(ValidationError):
+            Settings(**{campo: malo})
+
+
 @pytest.mark.parametrize("malo", [float("inf"), float("-inf"), float("nan"), 101, 0])
 def test_validate_ascii_ratio_rechaza_no_finitos(malo):
     with pytest.raises(ValueError):

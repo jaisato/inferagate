@@ -29,6 +29,7 @@ from fastapi.responses import JSONResponse, Response
 from inferagate.api.execution import BackendExecutor
 from inferagate.api.streaming import GuardedStreamResponse, StreamRelay
 from inferagate.api.usage import (
+    MAX_TOKENS_REPORTADOS,
     CompletionEstimate,
     Cotas,
     UsageRecorder,
@@ -51,6 +52,7 @@ from inferagate.routing.providers.openai_like import (
     embeddings,
 )
 from inferagate.routing.router import UnknownAliasError
+from inferagate.settings import RAZON_ASCII_MAX, RAZON_ASCII_MIN
 from inferagate.telemetry import metrics
 
 logger = logging.getLogger("inferagate.api")
@@ -112,12 +114,20 @@ def _pide_audio(payload: dict[str, Any]) -> bool:
 
 
 def _entero(valor: Any, defecto: int) -> int:
-    """Entero positivo del payload o el valor por defecto (nunca lanza)."""
+    """Entero positivo del payload o el valor por defecto (nunca lanza).
+
+    Acotado a ``MAX_TOKENS_REPORTADOS``: un ``max_tokens``/``n`` enorme del
+    cliente (``10**400``, o ``1e400`` que llega como inf) desbordaba el cálculo
+    de coste en float con un 500; acotado, la reserva simplemente no cabe
+    (429 budget_insufficient).
+    """
     try:
         n = int(valor)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return defecto
-    return n if n > 0 else defecto
+    if n <= 0:
+        return defecto
+    return min(n, MAX_TOKENS_REPORTADOS)
 
 
 # Cache de encoders tiktoken por modelo; None = tiktoken ausente o modelo
@@ -150,9 +160,19 @@ RAZON_ASCII_POR_DEFECTO = 1.0  # un token por byte: la cota segura
 
 
 def validate_ascii_ratio(ascii_chars_per_token: float) -> float:
-    """Valida la razón caracteres ASCII/token: finita y en (0, 100]."""
-    if not (math.isfinite(ascii_chars_per_token) and 0 < ascii_chars_per_token <= 100):
-        raise ValueError("ascii_chars_per_token debe ser finito y estar en (0, 100]")
+    """Valida la razón caracteres ASCII/token: finita y en [0.1, 100].
+
+    Por debajo de 0.1 no tiene sentido (1.0 ya es un token por byte) y una razón
+    diminuta (5e-324) hace ``ascii / razón`` infinito y desborda ``math.ceil``.
+    """
+    if not (
+        math.isfinite(ascii_chars_per_token)
+        and RAZON_ASCII_MIN <= ascii_chars_per_token <= RAZON_ASCII_MAX
+    ):
+        raise ValueError(
+            f"ascii_chars_per_token debe ser finito y estar en "
+            f"[{RAZON_ASCII_MIN}, {RAZON_ASCII_MAX}]"
+        )
     return float(ascii_chars_per_token)
 
 
@@ -815,12 +835,31 @@ def _gateway(request: Request) -> Gateway:
     return request.app.state.gateway
 
 
+def _float_finito(texto: str) -> float:
+    valor = float(texto)
+    if not math.isfinite(valor):
+        raise ValueError(f"número no finito: {texto}")
+    return valor
+
+
+def _rechazar_constante(texto: str) -> Any:
+    raise ValueError(f"constante no válida en JSON: {texto}")
+
+
+async def _leer_json(request: Request) -> Any:
+    """Cuerpo JSON estricto: rechaza NaN/Infinity y números que desbordan a inf
+    (``1e400``). Reenviarlos rompía la serialización hacia el backend (500)."""
+    return json.loads(
+        await request.body(), parse_float=_float_finito, parse_constant=_rechazar_constante
+    )
+
+
 @router.post("/v1/chat/completions")
 async def post_chat_completions(request: Request):
     """Chat completions OpenAI-compatible (SSE si stream=true)."""
     try:
-        payload = await request.json()
-    except json.JSONDecodeError:
+        payload = await _leer_json(request)
+    except ValueError:  # incluye json.JSONDecodeError
         return _error(400, "Cuerpo JSON inválido.", "invalid_request_error", "invalid_json")
     return await _gateway(request).chat(payload, request.state.auth)
 
@@ -829,8 +868,8 @@ async def post_chat_completions(request: Request):
 async def post_embeddings(request: Request):
     """Embeddings OpenAI-compatible."""
     try:
-        payload = await request.json()
-    except json.JSONDecodeError:
+        payload = await _leer_json(request)
+    except ValueError:  # incluye json.JSONDecodeError
         return _error(400, "Cuerpo JSON inválido.", "invalid_request_error", "invalid_json")
     return await _gateway(request).embed(payload, request.state.auth)
 

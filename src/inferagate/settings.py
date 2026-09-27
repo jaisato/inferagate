@@ -11,6 +11,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from inferagate.api.image_size import MAX_TOKENS_IMAGEN_HIGH
 
+# Límites de validación de las cotas de estimación de presupuesto.
+MAX_TOKENS_COTA = 1_000_000_000  # como MAX_TOKENS_REPORTADOS: nada real se acerca
+RAZON_ASCII_MIN = 0.1
+RAZON_ASCII_MAX = 100.0
+
 
 class Settings(BaseSettings):
     """Ajustes del gateway. Ver `.env.example` para la lista comentada."""
@@ -68,39 +73,45 @@ class Settings(BaseSettings):
     injection_block_threshold: float = 0.7  # score >= umbral dispara la acción
 
     # --- Presupuestos ---
-    # Las cotas de estimación (tokens) deben ser ≥ 1 y la razón ASCII finita en
-    # (0, 100]: un 0, un negativo o una razón infinita reservaría 0 (o menos)
-    # y la petición saltaría el presupuesto. Se valida al arrancar.
+    # Las cotas de estimación (tokens) deben estar en [1, 1e9] y la razón ASCII
+    # ser finita en [0.1, 100]: un 0, un negativo o una razón infinita
+    # reservaría 0 (o menos) y la petición saltaría el presupuesto; un valor
+    # enorme desbordaría el cálculo de coste (float). Se valida al arrancar.
     budget_warning_ratio: float = 0.8  # corte suave: cabecera de aviso
     default_monthly_budget_eur: float = 10.0
     # Tokens de salida supuestos al estimar el coste de una petición que no
     # fija max_tokens; la reserva usa esa estimación hasta conocer el uso real.
-    budget_estimate_max_tokens: int = Field(default=1024, ge=1)
+    budget_estimate_max_tokens: int = Field(default=1024, ge=1, le=MAX_TOKENS_COTA)
     # Cota inferior de tokens de entrada por fichero (`file`) cuando el backend
     # no reporta usage: lo que cuenta un `file_id` (tamaño desconocido) y el
     # mínimo de un `file_data` en línea (sus bytes no acotan el texto extraído
     # de un PDF comprimido). Heurística de cota superior: súbela si hace falta.
-    budget_estimate_file_ref_tokens: int = Field(default=8000, ge=1)
+    budget_estimate_file_ref_tokens: int = Field(default=8000, ge=1, le=MAX_TOKENS_COTA)
     # Cota inferior de tokens por audio en base64 (`input_audio`, audio de
     # salida o del historial) sin usage del backend: sus bytes no acotan la
     # duración (bitrate desconocido). Heurística de cota superior: súbela si
     # se envían audios largos.
-    budget_estimate_audio_tokens: int = Field(default=8000, ge=1)
+    budget_estimate_audio_tokens: int = Field(default=8000, ge=1, le=MAX_TOKENS_COTA)
     # Tokens por imagen (detail high/auto) sin usage del backend cuando no se
     # pueden leer sus dimensiones (URL, file_id, formato desconocido). Por
     # defecto, el máximo demostrado de la regla de teselas (8 teselas = 1445):
     # ninguna proporción cuesta más. Súbelo si tu proveedor factura distinto.
-    budget_estimate_image_tokens: int = Field(default=MAX_TOKENS_IMAGEN_HIGH, ge=1)
+    budget_estimate_image_tokens: int = Field(
+        default=MAX_TOKENS_IMAGEN_HIGH, ge=1, le=MAX_TOKENS_COTA
+    )
     # Caracteres ASCII por token de la heurística que estima tokens sin usage
     # del backend. Solo se usa si tiktoken no está instalado o no conoce el
     # modelo; sobreestima a propósito: 1.0 = un token por byte (cota segura
     # de un BPE a nivel de byte). Instalar el extra `tokens` (tiktoken) da
     # estimaciones ajustadas; subir la razón (p. ej. 4) también, a costa de
     # infraestimar texto de alta entropía.
-    # Rango (0, 100], finito: ningún tokenizador promedia más de 100 caracteres
-    # ASCII por token, y una razón enorme (o inf) anularía la estimación.
+    # Rango [0.1, 100], finito: menos de 0.1 caracteres por token no tiene
+    # sentido (1.0 = un token por byte ya es la cota conservadora) y una razón
+    # diminuta desborda la división; ningún tokenizador promedia más de 100
+    # caracteres ASCII por token, y una razón enorme (o inf) anularía la
+    # estimación.
     budget_heuristic_ascii_chars_per_token: float = Field(
-        default=1.0, gt=0, le=100, allow_inf_nan=False
+        default=1.0, ge=RAZON_ASCII_MIN, le=RAZON_ASCII_MAX, allow_inf_nan=False
     )
 
     # --- Telemetría / privacidad ---

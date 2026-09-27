@@ -1035,3 +1035,41 @@ async def test_invariante_reserva_cubre_liquidacion_sin_usage(
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
     # Liquidación = max(estimación, reserva): igual a la reserva ⇔ estimación ≤ reserva.
     assert fila.tokens_out == reservado
+
+
+@pytest.mark.parametrize(
+    ("campo", "valor", "estado"),
+    [
+        ("max_tokens", "1" + "0" * 400, 429),
+        ("n", "1" + "0" * 400, 429),
+        ("max_completion_tokens", "1" + "0" * 400, 429),
+        ("max_tokens", "1e400", 400),
+        ("temperature", "1e400", 400),
+        ("max_tokens", "NaN", 400),
+        ("max_tokens", "Infinity", 400),
+    ],
+    ids=["max_tokens-entero-enorme", "n-entero-enorme", "max_completion_tokens-entero-enorme",
+         "max_tokens-1e400", "temperature-1e400", "max_tokens-NaN", "max_tokens-Infinity"],
+)
+async def test_limites_enormes_del_cliente_no_revientan(app, client, clave, campo, valor, estado):
+    """`max_tokens: 10**400` desbordaba el coste en float (500 antes del
+    backend): se acota y la reserva no cabe (429). Un número no finito
+    (`1e400` → inf, NaN, Infinity) rompía el reenvío al backend (500): el
+    cuerpo se rechaza como JSON inválido (400)."""
+    cuerpo = (
+        '{"model":"fast","messages":[{"role":"user","content":"hola ' + campo + '"}],'
+        f'"{campo}":{valor}}}'
+    )
+    with respx.mock(assert_all_called=False) as mock:
+        ruta = mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=chat_response())
+        )
+        r = await client.post(
+            "/v1/chat/completions",
+            content=cuerpo.encode(),
+            headers={**_headers(clave), "content-type": "application/json"},
+        )
+    assert r.status_code == estado, r.text
+    codigo = "budget_insufficient" if estado == 429 else "invalid_json"
+    assert r.json()["error"]["code"] == codigo
+    assert not ruta.called
