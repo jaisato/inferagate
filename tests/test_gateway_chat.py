@@ -204,7 +204,7 @@ async def test_sin_usage_reportado_se_estima_y_se_factura(app, client, clave):
         with app.state.session_factory() as session:
             fila = session.query(Usage).order_by(Usage.id.desc()).first()
         assert fila.tokens_in > 0
-        assert fila.tokens_out > 1  # la estimación, no el suelo de max_tokens=1
+        assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
         assert fila.cost_eur > 0
 
 
@@ -321,7 +321,7 @@ async def test_sin_completion_tokens_cuenta_tool_calls_generadas(app, client, cl
         with app.state.session_factory() as session:
             fila = session.query(Usage).order_by(Usage.id.desc()).first()
         # Cota holgada: vale con tiktoken o con la heurística de 4 chars/token.
-        assert fila.tokens_out >= len(argumentos) // 8
+        assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
 
 
 async def test_sin_completion_tokens_cuenta_refusal(app, client, clave):
@@ -339,7 +339,7 @@ async def test_sin_completion_tokens_cuenta_refusal(app, client, clave):
     assert r.status_code == 200
     with app.state.session_factory() as session:
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
-    assert fila.tokens_out >= len(negativa) // 8
+    assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
 
 
 async def test_embeddings_tokenizados_sin_usage_cuentan_ids(app, client, clave):
@@ -420,7 +420,7 @@ async def test_sin_completion_tokens_cuenta_razonamiento(app, client, clave):
         assert r.status_code == 200
         with app.state.session_factory() as session:
             fila = session.query(Usage).order_by(Usage.id.desc()).first()
-        assert fila.tokens_out >= len(razonamiento) // 8, extra.keys()
+        assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
 
 
 async def test_sin_completion_tokens_cuenta_audio(app, client, clave):
@@ -436,7 +436,7 @@ async def test_sin_completion_tokens_cuenta_audio(app, client, clave):
         ({"id": "a1", "transcript": transcripcion}, len(transcripcion) // 8),
         ({"id": "a2", "data": datos}, 20_000 // AUDIO_BYTES_POR_TOKEN),
     ]
-    for i, (audio, minimo) in enumerate(variantes):
+    for i, (audio, _minimo) in enumerate(variantes):
         cuerpo = chat_response()
         cuerpo["choices"][0]["message"] = {"role": "assistant", "content": None, "audio": audio}
         cuerpo["usage"] = {"prompt_tokens": 10, "completion_tokens": None}
@@ -449,7 +449,7 @@ async def test_sin_completion_tokens_cuenta_audio(app, client, clave):
         assert r.status_code == 200
         with app.state.session_factory() as session:
             fila = session.query(Usage).order_by(Usage.id.desc()).first()
-        assert fila.tokens_out >= minimo, audio.keys()
+        assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
 
 
 async def test_sin_prompt_tokens_imagen_en_data_uri_no_tokeniza_base64(app, client, clave):
@@ -492,10 +492,7 @@ async def test_sin_completion_tokens_audio_por_eleccion_y_maximo(app, client, cl
     corta no tapa los datos, ni la de una elección los de otra."""
     import base64
 
-    from inferagate.api.usage import AUDIO_BYTES_POR_TOKEN
-
     datos = base64.b64encode(b"\x00" * 40_000).decode()
-    por_bytes = 40_000 // AUDIO_BYTES_POR_TOKEN
     variantes = [
         # Transcripción corta + datos en la misma elección → manda la cota por bytes.
         [{"index": 0, "message": {"role": "assistant", "content": None,
@@ -521,7 +518,7 @@ async def test_sin_completion_tokens_audio_por_eleccion_y_maximo(app, client, cl
         assert r.status_code == 200
         with app.state.session_factory() as session:
             fila = session.query(Usage).order_by(Usage.id.desc()).first()
-        assert fila.tokens_out >= por_bytes, i
+        assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
 
 
 async def test_sin_prompt_tokens_ficheros_en_linea_y_por_referencia(app, client, clave, monkeypatch):
@@ -691,8 +688,6 @@ async def test_sin_completion_tokens_se_liquida_a_la_salida_reservada(app, clien
 async def test_sin_completion_tokens_cuenta_enmarcado_por_tool_call(app, client, clave):
     """Muchas tool calls vacías (sin argumentos) cuentan su id, type y un
     enmarcado por llamada; antes solo el nombre."""
-    from inferagate.api.usage import TOKENS_POR_LLAMADA
-
     n = 40
     cuerpo = chat_response()
     cuerpo["choices"][0]["message"] = {
@@ -714,7 +709,7 @@ async def test_sin_completion_tokens_cuenta_enmarcado_por_tool_call(app, client,
     assert r.status_code == 200
     with app.state.session_factory() as session:
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
-    assert fila.tokens_out >= n * TOKENS_POR_LLAMADA
+    assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
 
 
 async def test_audio_base64_nunca_por_debajo_de_la_cota(app, client, clave, monkeypatch):
@@ -762,7 +757,7 @@ async def test_audio_base64_nunca_por_debajo_de_la_cota(app, client, clave, monk
     assert r.status_code == 200
     with app.state.session_factory() as session:
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
-    assert fila.tokens_out == 3000
+    assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
 
 
 async def test_usage_anidado_no_finito_se_anula(app, client, clave):
@@ -962,26 +957,33 @@ async def test_imagen_por_teselas_de_su_cabecera_o_cota(app, client, clave, monk
     assert 3333 <= fila.tokens_in <= 3333 + 40
 
 
+@pytest.mark.parametrize("salida", ["justa", "ascii-larga", "audio-enorme"])
 @pytest.mark.parametrize("stream", [False, True], ids=["no-stream", "stream"])
 @pytest.mark.parametrize("max_tokens", [None, 50], ids=["sin-max", "max50"])
 @pytest.mark.parametrize("n", [1, 3])
 @pytest.mark.parametrize("modalidad", ["texto", "audio", "texto+audio"])
 async def test_invariante_reserva_cubre_liquidacion_sin_usage(
-    app, client, clave, modalidad, n, max_tokens, stream
+    app, client, clave, monkeypatch, modalidad, n, max_tokens, stream, salida
 ):
-    """Para cada combinación de modalidad, n, max_tokens y streaming: la salida
-    más larga dentro de los límites (texto de `max_tokens` tokens y audio corto
-    por elección), sin usage del backend, nunca se liquida por encima de lo
-    reservado. Antes, texto+audio reservaba max(texto, audio) pero liquidaba
-    texto + audio."""
+    """Invariante por construcción: sin usage del backend, la salida liquidada
+    nunca supera la reservada, para cualquier combinación de modalidad, n,
+    max_tokens (o su ausencia) y streaming, y cualquier forma de salida:
+    - justa: texto de `max_tokens` caracteres y audio corto por elección;
+    - ascii-larga: texto de 4 × `max_tokens` caracteres (≈ `max_tokens` tokens
+      reales), que la heurística de 1 token/byte estimaba en 4× la reserva;
+    - audio-enorme: base64 muy por encima de la cota de audio.
+    Sin límite del cliente, la petición reenviada lleva el límite inyectado."""
     import base64
 
     gw = app.state.gateway
+    monkeypatch.setattr(gw.settings, "budget_estimate_audio_tokens", 50)
     ajustes = gw.settings
     texto_max = max_tokens or ajustes.budget_estimate_max_tokens
     pide_audio = "audio" in modalidad
     con_texto = "texto" in modalidad
-    peticion = _peticion(messages=[{"role": "user", "content": f"{modalidad} {n} {max_tokens}"}])
+    peticion = _peticion(
+        messages=[{"role": "user", "content": f"{modalidad} {n} {max_tokens} {salida}"}]
+    )
     peticion["n"] = n
     if max_tokens is not None:
         peticion["max_tokens"] = max_tokens
@@ -990,26 +992,15 @@ async def test_invariante_reserva_cubre_liquidacion_sin_usage(
         peticion["audio"] = {"voice": "alloy", "format": "mp3"}
     reservado = gw._reserved_output_tokens(peticion)
 
-    # Salida máxima dentro de los límites: con la heurística por defecto (1
-    # token por carácter ASCII), `texto_max` caracteres son `texto_max` tokens.
-    corto = base64.b64encode(b"\x00" * 1_000).decode()  # muy por debajo de la cota
+    largo_texto = 4 * texto_max if salida == "ascii-larga" else texto_max
+    bytes_audio = 200 * 50 * 10 if salida == "audio-enorme" else 1_000
+    audio = base64.b64encode(b"\x00" * bytes_audio).decode()
     mensajes = []
     for _ in range(n):
-        mensaje: dict = {"role": "assistant", "content": "x" * texto_max if con_texto else None}
+        mensaje: dict = {"role": "assistant", "content": "x" * largo_texto if con_texto else None}
         if pide_audio:
-            mensaje["audio"] = {"id": "a", "data": corto}
+            mensaje["audio"] = {"id": "a", "data": audio}
         mensajes.append(mensaje)
-
-    # La estimación de esa salida no supera la reserva (y la iguala en el peor caso).
-    from inferagate.api.usage import CompletionEstimate
-
-    estimacion = CompletionEstimate(gw._cotas())
-    for i, mensaje in enumerate(mensajes):
-        estimacion.add(mensaje, i)
-    estimado = estimacion.tokens("modelo-desconocido", gw._estimar)
-    assert estimado <= reservado
-    if con_texto and pide_audio:
-        assert estimado == reservado
 
     if stream:
         trozos = b""
@@ -1028,13 +1019,23 @@ async def test_invariante_reserva_cubre_liquidacion_sin_usage(
         del cuerpo["usage"]
         respuesta = Response(200, json=cuerpo)
     with respx.mock(assert_all_called=True) as mock:
-        mock.post("http://backend-a.test/v1/chat/completions").mock(return_value=respuesta)
+        ruta = mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=respuesta
+        )
         r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
     assert r.status_code == 200
+    reenviado = json.loads(ruta.calls.last.request.content)
+    if max_tokens is None:
+        # Límite inyectado: por elección, texto por defecto + audio si se pide.
+        esperado = ajustes.budget_estimate_max_tokens + (50 if pide_audio else 0)
+        assert reenviado["max_tokens"] == esperado
+        assert reservado == esperado * n
+    else:
+        assert reenviado["max_tokens"] == max_tokens
     with app.state.session_factory() as session:
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
-    # Liquidación = max(estimación, reserva): igual a la reserva ⇔ estimación ≤ reserva.
-    assert fila.tokens_out == reservado
+    assert fila.tokens_out <= reservado
+    assert fila.tokens_out == reservado  # sin usage: exactamente la reserva
 
 
 @pytest.mark.parametrize(

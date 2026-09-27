@@ -100,13 +100,19 @@ Otras decisiones de implementación:
   reserva el coste estimado de la petición (tokens de entrada reales ×
   `max_tokens` de salida, o `IG_BUDGET_ESTIMATE_MAX_TOKENS` si no se indica,
   más `IG_BUDGET_ESTIMATE_AUDIO_TOKENS` si se pide salida de audio, por cada
-  una de las `n` elecciones, al precio del backend más caro de la cadena) bajo el candado de la clave.
+  una de las `n` elecciones, al precio del backend más caro de la cadena)
+  bajo el candado de la clave. **Si el cliente no fija `max_tokens` ni
+  `max_completion_tokens`, el gateway inyecta `max_tokens` con ese valor por
+  defecto** (más la cota de audio si pide audio) en la petición reenviada, de
+  modo que la reserva es un límite que el backend aplica de verdad.
   Si la estimación no cabe responde `429 budget_insufficient` sin gastar; al
   terminar (también en streaming y si el cliente aborta) la reserva se
-  liquida con el uso real. Si el backend no reporta `completion_tokens`, la
-  salida liquidada nunca baja de la reservada (el razonamiento oculto no es
-  visible en la respuesta). Sin usage del backend los tokens se estiman con
-  tiktoken (extra `tokens`); si no está instalado o no conoce el modelo, una
+  liquida con el uso real que reporte el backend, que es autoritativo (solo
+  puede superar la reserva si el backend ignora el límite de salida). Si el
+  backend no reporta `completion_tokens`, la salida se liquida exactamente a
+  la reservada: no puede generar más (el límite se aplica) y así se cubre el
+  razonamiento oculto, que no es visible en la respuesta. Sin
+  `prompt_tokens`, la entrada se estima con tiktoken (extra `tokens`); si no está instalado o no conoce el modelo, una
   heurística que sobreestima a propósito (por defecto un token por byte,
   `IG_BUDGET_HEURISTIC_ASCII_CHARS_PER_TOKEN=1.0`): instala `tokens` o sube
   esa razón (p. ej. 4) para estimaciones más ajustadas. Las imágenes se miden

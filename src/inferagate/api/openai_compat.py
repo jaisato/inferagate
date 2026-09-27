@@ -30,7 +30,6 @@ from inferagate.api.execution import BackendExecutor
 from inferagate.api.streaming import GuardedStreamResponse, StreamRelay
 from inferagate.api.usage import (
     MAX_TOKENS_REPORTADOS,
-    CompletionEstimate,
     Cotas,
     UsageRecorder,
     estimate_prompt_tokens,
@@ -343,19 +342,21 @@ class Gateway:
         """Tokens de salida reservados: (texto + audio) × n por elección.
 
         - texto: max_completion_tokens (o max_tokens, o
-          IG_BUDGET_ESTIMATE_MAX_TOKENS);
+          IG_BUDGET_ESTIMATE_MAX_TOKENS, que entonces se inyecta en la petición
+          reenviada como límite real; ver :meth:`_payload_backend`);
         - audio: IG_BUDGET_ESTIMATE_AUDIO_TOKENS si se pide salida de audio
           (``modalities`` con ``"audio"`` o parámetro ``audio``), 0 si no.
 
-        Se suman igual que los suma la liquidación sin usage
-        (:class:`CompletionEstimate`: texto de la elección + su audio, con la
-        cota de audio como suelo), así la reserva nunca queda por debajo de la
-        liquidación de una salida dentro de esos límites.
-
-        También es el suelo de la salida liquidada cuando el backend no reporta
-        ``completion_tokens``: el razonamiento oculto de los modelos de
-        razonamiento no aparece en la respuesta y no se puede reconstruir, así
-        que en ese caso se mantiene la reserva en vez de liberarla.
+        Cuando el backend no reporta ``completion_tokens`` la salida se liquida
+        exactamente a este valor, por construcción:
+        - es el techo: el backend aplica el límite de salida de la petición, así
+          que no puede generar más; estimar la salida visible (heurística de un
+          token por byte, audio por bytes) la sobrestimaba varias veces;
+        - es el suelo: el razonamiento oculto de los modelos de razonamiento no
+          aparece en la respuesta y no se puede reconstruir.
+        Así la liquidación nunca supera la reserva. Si el backend sí reporta
+        usage, se factura lo reportado (autoritativo), que solo puede superar la
+        reserva si el backend ignora el límite.
         """
         limite = payload.get("max_completion_tokens")
         if limite is None:
@@ -364,6 +365,20 @@ class Gateway:
         if _pide_audio(payload):
             por_eleccion += self.settings.budget_estimate_audio_tokens
         return por_eleccion * _entero(payload.get("n"), 1)
+
+    def _payload_backend(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Petición a reenviar: si el cliente no fija límite de salida, se
+        inyecta ``max_tokens`` = IG_BUDGET_ESTIMATE_MAX_TOKENS (+ la cota de
+        audio si se pide salida de audio) por elección, para que la reserva
+        sea un límite que el backend aplica de verdad. Se usa ``max_tokens``
+        por compatibilidad con backends OpenAI-compatibles que no aceptan
+        ``max_completion_tokens``. La contabilidad usa el payload original."""
+        if any(payload.get(campo) is not None for campo in ("max_tokens", "max_completion_tokens")):
+            return payload
+        limite = self.settings.budget_estimate_max_tokens
+        if _pide_audio(payload):
+            limite += self.settings.budget_estimate_audio_tokens
+        return {**payload, "max_tokens": limite}
 
     def _estimate_embed(self, chain: list[BackendConfig], entrada: Any) -> float:
         tokens_in = estimate_embedding_tokens(entrada, chain[0].model, self._estimar)
@@ -483,6 +498,7 @@ class Gateway:
     ) -> Response:
         intentado = False
         fallos: list[Exception] = []
+        reenvio = self._payload_backend(payload)
         for backend in chain:
             permiso = self.executor.permit(backend)
             if permiso is None:
@@ -492,7 +508,7 @@ class Gateway:
             t0 = time.perf_counter()
             try:
                 resp = await self.executor.with_retries(
-                    lambda b=backend: chat_completions(self.http, b, payload), backend
+                    lambda b=backend: chat_completions(self.http, b, reenvio), backend
                 )
                 self.executor.success(backend, permiso)
             except (httpx.TransportError, BackendHTTPError) as exc:
@@ -532,17 +548,9 @@ class Gateway:
                 )
             tokens_out = reported_tokens(uso, "completion_tokens")
             if tokens_out is None:
-                salida = CompletionEstimate(self._cotas())
-                elecciones = data.get("choices") or [] if isinstance(data, dict) else []
-                for posicion, c in enumerate(elecciones):
-                    if isinstance(c, dict):
-                        salida.add(c.get("message"), c.get("index", posicion))
-                # Sin completion_tokens el razonamiento oculto es invisible:
-                # nunca por debajo de la salida reservada.
-                tokens_out = max(
-                    salida.tokens(backend.model, self._estimar),
-                    self._reserved_output_tokens(payload),
-                )
+                # Sin completion_tokens se liquida exactamente la salida
+                # reservada (ver _reserved_output_tokens).
+                tokens_out = self._reserved_output_tokens(payload)
             coste = self.pricebook.cost_eur(backend.model, tokens_in, tokens_out)
 
             self.usage.observe(
@@ -651,7 +659,9 @@ class Gateway:
             intentado = True
             entregado = False  # el permiso pasa al relay al devolver el SSE
             try:
-                agen, primero = await self.stream_relay.open(self.http, backend, payload)
+                agen, primero = await self.stream_relay.open(
+                    self.http, backend, self._payload_backend(payload)
+                )
             except BackendClientError as exc:
                 try:
                     cuerpo = json.loads(exc.body)

@@ -132,7 +132,7 @@ async def test_streaming_con_usage_nulo_estima_en_vez_de_romper(app, client, cla
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
     assert fila is not None
     assert fila.tokens_in > 0
-    assert fila.tokens_out > 1  # "Hola mundo" estimado, no el suelo de max_tokens=1
+    assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
 
 
 def _chunk(delta: dict, **extra) -> bytes:
@@ -191,7 +191,7 @@ async def test_streaming_sin_usage_cuenta_tool_calls_y_tools(app, client, clave)
         with app.state.session_factory() as session:
             fila = session.query(Usage).order_by(Usage.id.desc()).first()
         # Cotas holgadas: valen con tiktoken o con la heurística de 4 chars/token.
-        assert fila.tokens_out >= (2 * len(trozo)) // 8
+        assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
         assert fila.tokens_in >= len(json.dumps(herramienta, ensure_ascii=False)) // 8
 
 
@@ -216,7 +216,7 @@ async def test_streaming_sin_usage_cuenta_refusal(app, client, clave):
     assert r.status_code == 200
     with app.state.session_factory() as session:
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
-    assert fila.tokens_out >= (2 * len(trozo)) // 8
+    assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
 
 
 async def test_streaming_sin_prompt_tokens_cuenta_enmarcado_por_mensaje(app, client, clave):
@@ -276,7 +276,7 @@ async def test_streaming_sin_usage_cuenta_razonamiento(app, client, clave):
         assert r.status_code == 200
         with app.state.session_factory() as session:
             fila = session.query(Usage).order_by(Usage.id.desc()).first()
-        assert fila.tokens_out >= (2 * len(trozo)) // 8, deltas[0].keys()
+        assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
 
 
 async def test_streaming_sin_usage_cuenta_audio(app, client, clave):
@@ -293,7 +293,7 @@ async def test_streaming_sin_usage_cuenta_audio(app, client, clave):
         ([{"audio": {"id": "a2", "data": datos}}, {"audio": {"data": datos}}],
          20_000 // AUDIO_BYTES_POR_TOKEN),
     ]
-    for deltas, minimo in variantes:
+    for deltas, _minimo in variantes:
         cuerpo = (
             b"".join(_chunk({"role": "assistant", "content": None, **d}) for d in deltas)
             + _chunk({}, usage={"prompt_tokens": 5, "completion_tokens": None})
@@ -313,15 +313,13 @@ async def test_streaming_sin_usage_cuenta_audio(app, client, clave):
         assert r.status_code == 200
         with app.state.session_factory() as session:
             fila = session.query(Usage).order_by(Usage.id.desc()).first()
-        assert fila.tokens_out >= minimo, deltas[0]["audio"].keys()
+        assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
 
 
 async def test_streaming_audio_transcripcion_no_tapa_datos(app, client, clave):
     """En streaming, la transcripción corta de una elección no descarta los
     bytes de audio (de la misma ni de otra elección)."""
     import base64
-
-    from inferagate.api.usage import AUDIO_BYTES_POR_TOKEN
 
     datos = base64.b64encode(b"\x00" * 20_000).decode()
 
@@ -351,7 +349,7 @@ async def test_streaming_audio_transcripcion_no_tapa_datos(app, client, clave):
     assert r.status_code == 200
     with app.state.session_factory() as session:
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
-    assert fila.tokens_out >= 2 * (20_000 // AUDIO_BYTES_POR_TOKEN)
+    assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)
 
 
 @pytest.mark.parametrize(
@@ -396,7 +394,7 @@ async def test_streaming_sin_completion_tokens_reserva_y_tool_calls(app, client,
         for i in range(n)
     )
     cuerpo_llamadas = _chunk({"role": "assistant", "content": None}) + llamadas + usage_nulo
-    for cuerpo, extra, minimo, maximo in (
+    for cuerpo, extra, _minimo, _maximo in (
         (cuerpo_texto, {"max_tokens": 300}, 300, 300),
         # Enmarcado por llamada + id/type/nombre (≈15 caracteres por llamada).
         (cuerpo_llamadas, {"max_tokens": 1}, n * TOKENS_POR_LLAMADA, n * (TOKENS_POR_LLAMADA + 20)),
@@ -417,7 +415,7 @@ async def test_streaming_sin_completion_tokens_reserva_y_tool_calls(app, client,
         assert r.status_code == 200
         with app.state.session_factory() as session:
             fila = session.query(Usage).order_by(Usage.id.desc()).first()
-        assert minimo <= fila.tokens_out <= maximo, extra
+        assert fila.tokens_out == extra["max_tokens"], extra  # la salida reservada
 
 
 async def test_streaming_audio_base64_nunca_por_debajo_de_la_cota(app, client, clave, monkeypatch):
@@ -443,4 +441,4 @@ async def test_streaming_audio_base64_nunca_por_debajo_de_la_cota(app, client, c
     assert r.status_code == 200
     with app.state.session_factory() as session:
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
-    assert fila.tokens_out == 3000
+    assert fila.tokens_out == 1  # sin completion_tokens: exactamente la salida reservada (max_tokens=1)

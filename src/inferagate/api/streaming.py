@@ -21,7 +21,6 @@ from sse_starlette.sse import EventSourceResponse
 from inferagate.api.execution import BackendExecutor
 from inferagate.api.usage import (
     COTAS_POR_DEFECTO,
-    CompletionEstimate,
     Cotas,
     UsageRecorder,
     estimate_prompt_tokens,
@@ -108,11 +107,10 @@ class StreamRelay:
         y la señal final [DONE] para poder distinguir el truncamiento.
         La reserva se liquida con el coste real en el `finally`, también si
         el cliente aborta a mitad (CancelledError atraviesa el generador).
-        Sin ``completion_tokens`` la salida liquidada nunca baja de
-        ``tokens_out_reservados`` (el razonamiento oculto no es visible).
+        Sin ``completion_tokens`` la salida se liquida exactamente a
+        ``tokens_out_reservados``: nunca supera la reserva.
         """
         uso: dict[str, int] | None = None
-        salida = CompletionEstimate(cotas)
         ok = True
 
         def _procesar(chunk: str) -> None:
@@ -125,11 +123,6 @@ class StreamRelay:
                 return
             if isinstance(data.get("usage"), dict):
                 uso = data["usage"]
-            for eleccion in data.get("choices") or []:
-                # Contenido, razonamiento, fragmentos de tool calls y audio:
-                # muchas respuestas no traen `content`.
-                if isinstance(eleccion, dict):
-                    salida.add(eleccion.get("delta"), eleccion.get("index", 0))
 
         try:
             _procesar(primero)
@@ -171,9 +164,10 @@ class StreamRelay:
                 )
             tokens_out = reported_tokens(uso, "completion_tokens")
             if tokens_out is None:
-                tokens_out = max(
-                    salida.tokens(backend.model, self._estimar), tokens_out_reservados
-                )
+                # Sin completion_tokens se liquida exactamente la salida
+                # reservada: techo (el backend aplica el límite) y suelo
+                # (razonamiento oculto); ver Gateway._reserved_output_tokens.
+                tokens_out = tokens_out_reservados
             coste = self.pricebook.cost_eur(backend.model, tokens_in, tokens_out)
             self.usage.observe(
                 alias,
