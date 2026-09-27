@@ -354,7 +354,7 @@ async def test_streaming_audio_transcripcion_no_tapa_datos(app, client, clave):
     assert fila.tokens_out >= 2 * (20_000 // AUDIO_BYTES_POR_TOKEN)
 
 
-@pytest.mark.parametrize("valor", [b"1e400", b"5e12"])
+@pytest.mark.parametrize("valor", [b"1e400", b"5e12", b"0.9", b"-3", b"true"])
 async def test_streaming_usage_no_finito_se_estima(app, client, clave, valor):
     """`1e400` → inf: int(inf) lanzaba OverflowError dentro del `finally`."""
     chunks = SSE_CHUNKS.replace(

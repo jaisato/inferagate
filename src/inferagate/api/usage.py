@@ -24,9 +24,11 @@ MAX_TOKENS_REPORTADOS = 1_000_000_000
 def reported_tokens(uso: Any, campo: str) -> int | None:
     """Tokens que el backend dice haber usado, o None si no los reporta bien.
 
-    ``usage`` ausente, ``null`` o con valores no numéricos, negativos, no
-    finitos (``1e400`` se parsea como ``inf`` y ``int(inf)`` lanza
-    OverflowError) o absurdamente grandes cuenta como «no reportado»: quien
+    ``usage`` ausente, ``null`` o con valores no numéricos (``true`` incluido),
+    negativos, no enteros (``0.9`` se truncaba a 0 y dejaba la petición
+    gratis; ``7.0`` sí vale), no finitos (``1e400`` se parsea como ``inf`` y
+    ``int(inf)`` lanza OverflowError) o absurdamente grandes cuenta como «no
+    reportado»: quien
     llama estima en ese caso. Facturar 0 dejaba gratis (y fuera del
     presupuesto) cualquier backend que omitiera usage, y un ``int(None)``
     reventaba la respuesta tras haber consumido el backend.
@@ -37,6 +39,8 @@ def reported_tokens(uso: Any, campo: str) -> int | None:
     if isinstance(valor, bool) or not isinstance(valor, int | float):
         return None
     if not math.isfinite(valor) or not 0 <= valor <= MAX_TOKENS_REPORTADOS:
+        return None
+    if isinstance(valor, float) and not valor.is_integer():
         return None
     return int(valor)
 

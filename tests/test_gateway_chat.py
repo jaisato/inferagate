@@ -625,7 +625,7 @@ async def test_sin_prompt_tokens_partes_refusal_se_tokenizan(app, client, clave)
     assert fila.tokens_in >= len(largo) // 5
 
 
-@pytest.mark.parametrize("valor", ["1e400", "-1e400", "5e12"])
+@pytest.mark.parametrize("valor", ["1e400", "-1e400", "5e12", "0.9", "12.5", "-3", "true"])
 async def test_usage_no_finito_o_absurdo_se_estima(app, client, clave, valor):
     """`1e400` se parsea como inf: int(inf) lanzaba OverflowError (500 tras
     consumir el backend). No finitos o absurdos cuentan como no reportados."""
@@ -884,3 +884,14 @@ async def test_referencias_opacas_cuentan_la_cota(app, client, clave, monkeypatc
         with app.state.session_factory() as session:
             fila = session.query(Usage).order_by(Usage.id.desc()).first()
         assert minimo <= fila.tokens_in <= minimo + 80, (i, fila.tokens_in)
+
+
+def test_reported_tokens_acepta_solo_enteros_validos():
+    """0.9 se truncaba a 0 (petición gratis); los floats enteros sí valen."""
+    from inferagate.api.usage import reported_tokens
+
+    assert reported_tokens({"t": 7}, "t") == 7
+    assert reported_tokens({"t": 7.0}, "t") == 7
+    assert reported_tokens({"t": 0}, "t") == 0
+    for malo in (0.9, 12.5, -1, -1.0, True, False, "7", None, float("inf"), float("nan")):
+        assert reported_tokens({"t": malo}, "t") is None, malo
