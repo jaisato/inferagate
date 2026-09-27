@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from email.utils import formatdate
+
 import pytest
 import respx
 from httpx import AsyncClient, Response
@@ -13,6 +15,7 @@ from inferagate.routing.providers.openai_like import (
     _headers,
     chat_completions,
     embeddings,
+    parse_retry_after,
     stream_chat_completions,
 )
 
@@ -82,10 +85,68 @@ async def test_stream_4xx_before_first_chunk_raises_client_error():
     async with AsyncClient() as client:
         with respx.mock(assert_all_called=True) as mock:
             mock.post("http://prov.test/v1/chat/completions").mock(
-                return_value=Response(429, text='{"error": {"message": "rate limited"}}')
+                return_value=Response(404, text='{"error": {"message": "modelo retirado"}}')
             )
             flujo = stream_chat_completions(client, _backend(), {"messages": [], "stream": True})
             with pytest.raises(BackendClientError) as exc:
                 await flujo.__anext__()
+    assert exc.value.status_code == 404
+    assert "modelo retirado" in exc.value.body
+
+
+async def test_stream_429_before_first_chunk_is_retryable_with_retry_after():
+    """Antes el 429 se trataba como error del cliente (sin fallback); ahora es
+    un fallo del backend con la espera que pidió."""
+    async with AsyncClient() as client:
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("http://prov.test/v1/chat/completions").mock(
+                return_value=Response(
+                    429, text='{"error": {"message": "rate limited"}}',
+                    headers={"Retry-After": "7"},
+                )
+            )
+            flujo = stream_chat_completions(client, _backend(), {"messages": [], "stream": True})
+            with pytest.raises(BackendHTTPError) as exc:
+                await flujo.__anext__()
     assert exc.value.status_code == 429
+    assert exc.value.retry_after == 7.0
     assert "rate limited" in exc.value.body
+
+
+@pytest.mark.parametrize("status", [429, 408])
+async def test_backend_429_and_408_raise_retryable_error(status):
+    async with AsyncClient() as client:
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("http://prov.test/v1/chat/completions").mock(
+                return_value=Response(status, text="slow down")
+            )
+            with pytest.raises(BackendHTTPError) as exc:
+                await chat_completions(client, _backend(), {"messages": []})
+    assert exc.value.status_code == status
+    assert exc.value.retry_after is None  # sin cabecera
+
+
+async def test_embeddings_429_raises_retryable_error():
+    async with AsyncClient() as client:
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("http://prov.test/v1/embeddings").mock(
+                return_value=Response(429, text="quota", headers={"Retry-After": "1.5"})
+            )
+            with pytest.raises(BackendHTTPError) as exc:
+                await embeddings(client, _backend(), {"input": "hola"})
+    assert exc.value.retry_after == 1.5
+
+
+def test_parse_retry_after_seconds_and_http_date():
+    assert parse_retry_after(None) is None
+    assert parse_retry_after("") is None
+    assert parse_retry_after("30") == 30.0
+    assert parse_retry_after(" 2.5 ") == 2.5
+    assert parse_retry_after("-3") == 0.0  # nunca negativo
+    assert parse_retry_after("mañana") is None
+    # Fecha HTTP: se convierte a segundos relativos al instante dado.
+    ahora = 1_700_000_000.0
+    fecha = formatdate(ahora + 120, usegmt=True)
+    assert parse_retry_after(fecha, now=ahora) == pytest.approx(120.0, abs=1.0)
+    pasada = formatdate(ahora - 120, usegmt=True)
+    assert parse_retry_after(pasada, now=ahora) == 0.0

@@ -23,6 +23,10 @@ class Settings(BaseSettings):
     # --- Persistencia ---
     database_url: str = "sqlite:///./inferagate.db"
     redis_url: str = "redis://localhost:6381/0"
+    # Solo dev/tests: crea las tablas con create_all al arrancar. En cualquier
+    # otro entorno el esquema lo gestiona Alembic (`alembic upgrade head`) y
+    # el gateway se niega a arrancar si faltan las tablas.
+    db_auto_create: bool = False
 
     # --- Configuración declarativa ---
     models_config_path: str = "config/models.yaml"
@@ -31,10 +35,16 @@ class Settings(BaseSettings):
     # --- Reintentos y fallback ---
     retry_max_attempts: int = 2  # reintentos por backend (además del intento inicial)
     retry_backoff_base: float = 0.25  # segundos; backoff exponencial: base * 2**n
+    # 429/408 con Retry-After: se espera si es <= este máximo (segundos); si el
+    # backend pide más, se salta al siguiente de la cadena sin esperar.
+    retry_after_max_seconds: float = 2.0
 
     # --- Circuit breaker ---
     breaker_failure_threshold: int = 5  # fallos consecutivos para abrir
     breaker_cooldown_seconds: float = 30.0  # tiempo en abierto antes de half-open
+    # Si la sonda de half-open no emite veredicto en este tiempo (petición
+    # colgada, stream nunca iterado) cuenta como fallo y el breaker reabre.
+    breaker_probe_timeout_seconds: float = 120.0
 
     # --- Caché exacta ---
     cache_enabled: bool = True
@@ -44,6 +54,7 @@ class Settings(BaseSettings):
     # --- Caché semántica (grupo opcional `semantic`) ---
     semantic_cache_enabled: bool = False
     semantic_cache_threshold: float = 0.95  # similitud coseno mínima
+    semantic_cache_ttl_seconds: int = 3600  # caducidad de cada entrada (purga oportunista)
     qdrant_url: str = "http://localhost:6353"
     semantic_collection: str = "inferagate_semantic_cache"
     semantic_embedding_model: str = "intfloat/multilingual-e5-small"
@@ -56,6 +67,9 @@ class Settings(BaseSettings):
     # --- Presupuestos ---
     budget_warning_ratio: float = 0.8  # corte suave: cabecera de aviso
     default_monthly_budget_eur: float = 10.0
+    # Tokens de salida supuestos al estimar el coste de una petición que no
+    # fija max_tokens; la reserva usa esa estimación hasta conocer el uso real.
+    budget_estimate_max_tokens: int = 1024
 
     # --- Telemetría / privacidad ---
     log_prompts: bool = False  # privacy by default: nunca contenido salvo debug explícito

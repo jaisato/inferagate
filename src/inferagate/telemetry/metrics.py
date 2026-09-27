@@ -62,3 +62,10 @@ GUARDRAIL_EVENTS = Counter(
     "Eventos de guardarraíles por tipo (pii|injection) y acción (mask|block|log)",
     ["guardrail", "action"],
 )
+
+BUDGET_REJECTIONS = Counter(
+    "inferagate_budget_rejections_total",
+    "Peticiones rechazadas por presupuesto (exhausted=100 % gastado, "
+    "insufficient=la estimación no cabe en el saldo restante)",
+    ["reason"],
+)

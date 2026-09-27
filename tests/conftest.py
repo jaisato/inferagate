@@ -115,6 +115,7 @@ def test_settings(tmp_path) -> Settings:
     prices_path.write_text(yaml.safe_dump(PRICES_TEST), encoding="utf-8")
     return Settings(
         database_url=f"sqlite:///{tmp_path}/test.db",
+        db_auto_create=True,  # los tests no ejecutan Alembic (salvo los que lo prueban)
         models_config_path=str(models_path),
         prices_config_path=str(prices_path),
         retry_max_attempts=1,

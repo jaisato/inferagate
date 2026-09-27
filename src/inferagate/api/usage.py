@@ -1,11 +1,12 @@
-"""Registro de uso por petición: métricas Prometheus, ledger de gasto
-pendiente y fila en la tabla usage (en threadpool, sin bloquear el loop)."""
+"""Registro de uso por petición: métricas Prometheus, liquidación de la reserva
+de presupuesto y fila en la tabla usage (en threadpool, sin bloquear el loop)."""
 
 from __future__ import annotations
 
 from anyio import to_thread
 
-from inferagate.auth.middleware import AuthContext, PendingSpend
+from inferagate.auth.budget import BudgetLedger, Reservation
+from inferagate.auth.middleware import AuthContext
 from inferagate.db import Usage
 from inferagate.telemetry import metrics
 
@@ -13,9 +14,9 @@ from inferagate.telemetry import metrics
 class UsageRecorder:
     """Persiste el uso de cada petición y publica su telemetría asociada."""
 
-    def __init__(self, session_factory, pending_spend: PendingSpend) -> None:
+    def __init__(self, session_factory, ledger: BudgetLedger) -> None:
         self.session_factory = session_factory
-        self.pending_spend = pending_spend
+        self.ledger = ledger
 
     async def record(
         self,
@@ -30,11 +31,14 @@ class UsageRecorder:
         latency_ms: float,
         cached: bool = False,
         ab_group: str | None = None,
+        reservation: Reservation | None = None,
     ) -> None:
         """Persiste la fila de uso en threadpool (no bloquea el event loop).
 
-        Mientras la fila no está confirmada, el coste vive en `pending_spend`
-        para que el corte de presupuesto lo vea aunque la escritura tarde.
+        La reserva (si la hay) se liquida con el coste real antes de escribir;
+        mientras la fila no está confirmada, el coste vive como gasto pendiente
+        en el ledger para que el corte de presupuesto lo vea aunque la
+        escritura tarde.
         """
 
         def _insertar() -> None:
@@ -55,11 +59,14 @@ class UsageRecorder:
                 )
                 session.commit()
 
-        self.pending_spend.add(auth.key_id, cost_eur)
+        if reservation is not None and reservation.open:
+            reservation.settle(cost_eur)
+        else:
+            self.ledger.add_pending(auth.key_id, cost_eur)
         try:
             await to_thread.run_sync(_insertar)
         finally:
-            self.pending_spend.discard(auth.key_id, cost_eur)
+            self.ledger.discard_pending(auth.key_id, cost_eur)
 
     @staticmethod
     def observe(

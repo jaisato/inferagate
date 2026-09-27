@@ -14,7 +14,7 @@ import argparse
 import secrets
 
 from inferagate.auth.middleware import hash_key
-from inferagate.db import ApiKey, init_db, make_engine, make_session_factory
+from inferagate.db import ApiKey, ensure_schema, make_engine, make_session_factory
 from inferagate.settings import Settings
 
 
@@ -28,7 +28,7 @@ def create_key(
     """Crea la clave y devuelve el valor en claro (solo para mostrarlo)."""
     settings = settings or Settings()
     engine = make_engine(settings.database_url)
-    init_db(engine)
+    ensure_schema(engine, auto_create=settings.db_auto_create)
     session_factory = make_session_factory(engine)
 
     clave = "ig-" + secrets.token_urlsafe(32)

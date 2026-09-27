@@ -6,6 +6,7 @@ las consultas desde el camino async se ejecutan en threadpool.
 
 from __future__ import annotations
 
+import logging
 import math
 from datetime import datetime, timezone
 
@@ -19,9 +20,12 @@ from sqlalchemy import (
     String,
     create_engine,
     func,
+    inspect,
     select,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+logger = logging.getLogger("inferagate.db")
 
 
 def _utcnow_naive() -> datetime:
@@ -87,9 +91,40 @@ def make_session_factory(engine) -> sessionmaker[Session]:
 
 
 def init_db(engine) -> None:
-    """Crea las tablas si no existen. Solo para dev y tests: en producción el
-    esquema se gestiona con Alembic (`make migrate` / `alembic upgrade head`)."""
+    """Crea las tablas si no existen (`create_all`). Solo para tests y dev con
+    `IG_DB_AUTO_CREATE=true`: el esquema real se gestiona con Alembic."""
     Base.metadata.create_all(engine)
+
+
+class SchemaNotReadyError(RuntimeError):
+    """La BD no tiene el esquema del gateway: faltan las migraciones."""
+
+
+def ensure_schema(engine, auto_create: bool = False) -> None:
+    """Garantiza que el esquema existe antes de servir tráfico.
+
+    - `auto_create=True` (tests / dev): `create_all`, como antes.
+    - En cualquier otro caso Alembic es la única fuente del esquema: si
+      faltan las tablas se falla en el arranque con un mensaje accionable en
+      vez de crear tablas sin `alembic_version` (lo que después hace fallar
+      `alembic upgrade head` con "table already exists").
+    """
+    if auto_create:
+        init_db(engine)
+        return
+    inspector = inspect(engine)
+    faltan = [t for t in ("api_keys", "usage") if not inspector.has_table(t)]
+    if faltan:
+        raise SchemaNotReadyError(
+            f"faltan las tablas {faltan} en {engine.url.render_as_string(hide_password=True)}: "
+            "aplica las migraciones con `alembic upgrade head` (o `make migrate`). "
+            "Solo en desarrollo puedes usar IG_DB_AUTO_CREATE=true."
+        )
+    if not inspector.has_table("alembic_version"):
+        logger.warning(
+            "la BD tiene las tablas pero no alembic_version (creada con create_all): "
+            "ejecuta `alembic stamp head` para que las próximas migraciones apliquen"
+        )
 
 
 def month_start(now: datetime | None = None) -> datetime:

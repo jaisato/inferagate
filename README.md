@@ -16,16 +16,18 @@ necesita delante de sus modelos:
   reintentos con backoff y **circuit breaker** por backend.
 - **Caché de dos niveles**: exacta (Redis) y semántica (fastembed + Qdrant,
   umbral 0.95) con contador de **euros ahorrados**.
-- **Cuotas por API key**: presupuesto mensual en €, aviso al 80 % (cabecera) y
-  corte duro al 100 % (HTTP 429), con registro de uso por petición.
+- **Cuotas por API key**: presupuesto mensual en €, aviso al 80 % (cabecera),
+  corte duro al 100 % (HTTP 429) y **reserva del coste estimado** antes de
+  llamar al backend, de modo que N peticiones simultáneas no pueden gastar
+  más que el saldo; registro de uso por petición.
 - **Guardarraíles** al prompt entrante: PII española (DNI/NIE, IBAN, email,
   teléfono) con modos off/mask/block por clave, y detección heurística de
   prompt injection (off/log/block).
 - **Observabilidad completa**: métricas Prometheus (p95, TTFT, tokens, coste €,
   hit-rate, estado de breakers) + dashboard Grafana versionado + logs JSON sin
   contenido de prompts (privacy by default).
-- **Evals canarias** programadas (cron 6 h) que detectan regresiones al cambiar
-  un backend antes de que las vea producción.
+- **Evals canarias** (workflow manual, programables por cron) que detectan
+  regresiones al cambiar un backend antes de que las vea producción.
 
 Es el proyecto que **une el portfolio**: NormaRAG, AdapterForge, AgentMesh y
 DocuStruct consumen sus LLMs a través de esta pasarela.
@@ -49,9 +51,9 @@ flowchart LR
 ## Arquitectura y decisiones
 
 El flujo de una petición es: **auth (Bearer + presupuesto) → guardarraíles
-(PII/injection) → caché (exacta → semántica) → router (alias → cadena de
-backends, con A/B opcional) → passthrough httpx → telemetría + registro de
-uso**. En streaming, los chunks SSE del backend se reenvían tal cual y el TTFT
+(PII/injection) → caché (exacta → semántica) → reserva de presupuesto →
+router (alias → cadena de backends, con A/B opcional) → passthrough httpx →
+telemetría + registro de uso (liquida la reserva con el coste real)**. En streaming, los chunks SSE del backend se reenvían tal cual y el TTFT
 se mide en el gateway.
 
 Las tres decisiones estructurales están documentadas como ADRs:
@@ -66,8 +68,18 @@ Otras decisiones de implementación:
 
 - **Circuit breaker por backend** con estados closed/open/half-open (una única
   sonda en half-open), umbral de fallos y cooldown configurables por entorno.
-- **Los 4xx no hacen fallback** (son errores del cliente y se reenvían tal
-  cual); solo 5xx/timeout disparan reintentos y salto al siguiente backend.
+  La sonda caduca (`IG_BREAKER_PROBE_TIMEOUT_SECONDS`): si no emite veredicto
+  a tiempo cuenta como fallo y el breaker reabre, y todo permiso que sale de
+  su `try/finally` sin veredicto (excepción no prevista, stream nunca
+  iterado) se registra como fallo; el backend nunca queda bloqueado hasta el
+  reinicio.
+- **Los 4xx del cliente no hacen fallback** (400/401/404… se reenvían tal
+  cual). Disparan reintentos y salto al siguiente backend los 5xx, los
+  timeouts y también **429 y 408**, que describen el estado del backend: un
+  `Retry-After` corto (≤ `IG_RETRY_AFTER_MAX_SECONDS`) se respeta antes de
+  reintentar; uno largo provoca fallback inmediato. Si todos los backends
+  responden 429, el gateway devuelve `429 upstream_rate_limited` con el menor
+  `Retry-After` recibido.
 - **Política de cacheo conservadora**: solo no-stream, `temperature <= 0.2` y
   `n == 1`. La clave canónica normaliza whitespace y orden de parámetros.
 - **Cachés aisladas por API key**: la clave exacta incluye el ámbito de la API
@@ -76,7 +88,21 @@ Otras decisiones de implementación:
   qué preguntó otra. `/v1/*` no tiene modo sin autenticación, así que no hay
   caché compartida; a cambio, dos claves con el mismo prompt no comparten
   aciertos. Las entradas previas a este aislamiento no se sirven nunca: Redis
-  las expira por TTL y la colección de Qdrant puede borrarse para liberar sitio.
+  las expira por TTL y la purga de la caché semántica las elimina.
+- **Caché semántica acotada**: cada punto de Qdrant lleva `expires_at`
+  (`IG_SEMANTIC_CACHE_TTL_SECONDS`, 1 h por defecto) y la búsqueda filtra por
+  él; el id del punto es determinista (uuid5 de la clave canónica de la caché
+  exacta), así que repetir una petición renueva su entrada en vez de añadir
+  otra, y al escribir se purgan como mucho cada 5 min las caducadas y las
+  anteriores al TTL. La colección ya no crece sin límite.
+- **Presupuesto con reserva**: el middleware corta al 100 % del gasto
+  (persistido + en vuelo); además, antes de llamar al backend el gateway
+  reserva el coste estimado de la petición (tokens de entrada reales ×
+  `max_tokens` de salida, o `IG_BUDGET_ESTIMATE_MAX_TOKENS` si no se indica,
+  al precio del backend más caro de la cadena) bajo el candado de la clave.
+  Si la estimación no cabe responde `429 budget_insufficient` sin gastar; al
+  terminar (también en streaming y si el cliente aborta) la reserva se
+  liquida con el uso real. Un acierto de caché no cuesta y no necesita saldo.
 - **Privacidad por defecto**: los logs JSON nunca incluyen contenido de
   prompts (flag `IG_LOG_PROMPTS` solo para depuración local).
 
@@ -108,6 +134,7 @@ docker compose exec gateway python scripts/create_key.py --name demo --budget 10
 
 # 4) (alternativa dev sin Docker)
 pip install -e ".[dev]"        # runtime de referencia: Python 3.12
+alembic upgrade head           # crea/actualiza el esquema (IG_DATABASE_URL de .env)
 uvicorn --factory inferagate.app:create_app --reload
 
 # 5) Verificar
@@ -174,7 +201,7 @@ Cabeceras útiles de la respuesta: `X-InferaGate-Backend` (backend elegido),
 
 Cada alias publica un "modelo" en `/v1/models` y define una **cadena
 priorizada** de backends OpenAI-compatible. El gateway prueba el primero y, si
-falla (5xx/timeout tras reintentos), pasa al siguiente:
+falla (5xx/429/408/timeout tras reintentos), pasa al siguiente:
 
 ```yaml
 aliases:
@@ -229,10 +256,24 @@ pydantic-settings. La lista completa y comentada está en
 
 ## Migraciones de base de datos (Alembic)
 
-El esquema se versiona con [Alembic](https://alembic.sqlalchemy.org/): las
-revisiones viven en [`alembic/versions/`](alembic/versions) y la URL de
-conexión se resuelve desde `IG_DATABASE_URL` (entorno o `.env`), igual que en
-el gateway. `init_db()` (`create_all`) queda solo para dev y tests.
+El esquema se versiona con [Alembic](https://alembic.sqlalchemy.org/) y es
+**la única fuente del esquema**: las revisiones viven en
+[`alembic/versions/`](alembic/versions) y la URL de conexión se resuelve desde
+`IG_DATABASE_URL` (entorno o `.env`), igual que en el gateway. El gateway no
+crea tablas al arrancar: si faltan, falla en el arranque con un mensaje que
+remite a `alembic upgrade head` (antes `create_all` las creaba sin
+`alembic_version`, y la primera migración real fallaba con "table already
+exists"). `IG_DB_AUTO_CREATE=true` recupera el `create_all` solo para
+desarrollo local; los tests lo usan.
+
+- **Docker**: el entrypoint de la imagen ejecuta `alembic upgrade head` antes
+  de arrancar uvicorn (`IG_RUN_MIGRATIONS=false` lo desactiva si migra otro
+  job o hay varias réplicas).
+- **Sin Docker**: `alembic upgrade head` (o `make migrate`) antes del primer
+  arranque y tras cada actualización.
+- **BD creada con versiones anteriores** (tablas sin `alembic_version`): el
+  gateway arranca avisando; ejecuta `alembic stamp head` una vez para que las
+  próximas migraciones apliquen.
 
 ```bash
 # Aplicar las migraciones pendientes (equivale a make migrate)
@@ -263,9 +304,14 @@ python -m inferagate.evals.canary_runner \
 
 El runner genera un **informe markdown** y devuelve exit code ≠ 0 si la tasa de
 aciertos cae del umbral. El workflow [`canary.yml`](.github/workflows/canary.yml)
-lo ejecuta **cada 6 horas contra el VPS**; si falla, abre un issue automático
-con el informe (peter-evans/create-issue-from-file). Así, degradar un alias
-(p. ej. cambiar el backend de `quality`) se detecta antes que en producción.
+lo ejecuta contra el gateway desplegado **bajo demanda** (`workflow_dispatch`);
+si falla, abre un issue automático con el informe
+(peter-evans/create-issue-from-file). El `schedule` (cron 6 h) está desactivado
+hasta que el repositorio tenga los secrets `INFERAGATE_URL` /
+`INFERAGATE_API_KEY` y un gateway público detrás de un proxy: el badge del
+workflow seguirá en rojo por el último run programado hasta el próximo
+lanzamiento manual. Así, degradar un alias (p. ej. cambiar el backend de
+`quality`) se detecta antes que en producción.
 
 ## Observabilidad (Prometheus/Grafana)
 
@@ -346,7 +392,7 @@ servicio (`ALTER USER inferagate PASSWORD '…'`,
 | Workflow | Disparador | Qué hace |
 |---|---|---|
 | [`ci.yml`](.github/workflows/ci.yml) | push a `master`/PR | ruff + mypy + pytest (backends mockeados con respx) |
-| [`canary.yml`](.github/workflows/canary.yml) | cron 6 h + manual | Evals canarias contra el VPS; issue automático si hay regresión |
+| [`canary.yml`](.github/workflows/canary.yml) | manual (cron 6 h desactivado hasta tener secrets) | Evals canarias contra el VPS; issue automático si hay regresión |
 | [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | Reutiliza `ci.yml` y, si pasa, build multi-stage → GHCR `ghcr.io/jaisato/inferagate` |
 | [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras docker / manual | SSH al VPS: `compose pull && up -d` + smoke `/health` |
 | [`load-test.yml`](.github/workflows/load-test.yml) | manual | k6 dockerizado contra staging (`load/k6_chat.js`) con resumen como artefacto |
@@ -384,6 +430,7 @@ inferagate/
 │   ├── db.py                     # SQLAlchemy: api_keys, usage
 │   ├── api/openai_compat.py      # /v1/chat/completions (SSE), /v1/embeddings, /v1/models
 │   ├── auth/middleware.py        # Bearer + presupuesto (aviso 80 %, 429 al 100 %)
+│   ├── auth/budget.py            # ledger: reserva del coste estimado y liquidación
 │   ├── routing/
 │   │   ├── router.py             # alias → cadena priorizada
 │   │   ├── breaker.py            # circuit breaker closed/open/half-open
@@ -391,7 +438,7 @@ inferagate/
 │   │   └── providers/openai_like.py  # passthrough httpx (stream incluido)
 │   ├── cache/
 │   │   ├── exact.py              # sha256 canónico + Redis TTL + política
-│   │   └── semantic.py           # fastembed + Qdrant (lazy, umbral 0.95)
+│   │   └── semantic.py           # fastembed + Qdrant (lazy, umbral 0.95, TTL + purga)
 │   ├── guardrails/
 │   │   ├── pii.py                # DNI/NIE (mod 23), IBAN, email, teléfono ES
 │   │   └── injection.py          # score heurístico por patrones

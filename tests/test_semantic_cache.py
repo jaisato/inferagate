@@ -50,6 +50,7 @@ class QdrantFalso:
         self.upsert_error: Exception | None = None
         self.search_kwargs: dict | None = None
         self.payload_indexes: list[dict] = []
+        self.deletes: list = []
         QdrantFalso.instancias.append(self)
 
     def collection_exists(self, name: str) -> bool:
@@ -71,7 +72,12 @@ class QdrantFalso:
     def upsert(self, collection_name: str, points: list[PuntoFalso]) -> None:
         if self.upsert_error is not None:
             raise self.upsert_error
-        self.points.extend(points)
+        # Id determinista: el mismo punto se sobrescribe, como en Qdrant.
+        nuevos = {p.id for p in points}
+        self.points = [p for p in self.points if p.id not in nuevos] + list(points)
+
+    def delete(self, collection_name: str, points_selector) -> None:
+        self.deletes.append(points_selector)
 
 
 MODELS_FALSO = types.SimpleNamespace(
@@ -80,12 +86,24 @@ MODELS_FALSO = types.SimpleNamespace(
     PointStruct=PuntoFalso,
     KeywordIndexParams=lambda **kw: kw,
     KeywordIndexType=types.SimpleNamespace(KEYWORD="keyword"),
+    PayloadSchemaType=types.SimpleNamespace(FLOAT="float"),
     Filter=lambda **kw: kw,
     FieldCondition=lambda **kw: kw,
     MatchValue=lambda **kw: kw,
+    Range=lambda **kw: kw,
     IsNullCondition=lambda **kw: kw,
+    IsEmptyCondition=lambda **kw: kw,
     PayloadField=lambda **kw: kw,
+    FilterSelector=lambda **kw: kw,
 )
+
+LEJOS = 4_102_444_800.0  # 2100-01-01: caducidad "nunca" para los dobles
+
+
+def _almacenado(model: str, params: dict, entry, scope=None, expires_at: float = LEJOS) -> dict:
+    """Payload tal y como lo guardaría store(): con ámbito y caducidad."""
+    return {"scope": scope, "expires_at": expires_at, "model": model, "params": params,
+            "entry": entry}
 
 
 def _instalar_fakes(monkeypatch) -> None:
@@ -163,7 +181,7 @@ def test_hit_at_threshold(monkeypatch):
     payload = _payload("hola mundo", temperature=0.1)
     entrada = {"response": {"id": "r1"}, "cost_eur": 0.4}
     qdrant.search_hits = [
-        HitFalso(0.95, {"model": "model-a", "params": relevant_params(payload), "entry": entrada})
+        HitFalso(0.95, _almacenado("model-a", relevant_params(payload), entrada))
     ]
     antes = _metrica("hit")
     assert cache.lookup("model-a", payload) == entrada
@@ -176,7 +194,7 @@ def test_miss_below_threshold(monkeypatch):
     cache, qdrant = _cache_listo(monkeypatch)
     payload = _payload("hola mundo", temperature=0.1)
     qdrant.search_hits = [
-        HitFalso(0.94, {"model": "model-a", "params": relevant_params(payload), "entry": {}})
+        HitFalso(0.94, _almacenado("model-a", relevant_params(payload), {}))
     ]
     antes = _metrica("miss")
     assert cache.lookup("model-a", payload) is None
@@ -188,7 +206,7 @@ def test_params_mismatch_returns_none(monkeypatch):
     almacenado = _payload("hola mundo", temperature=0.9)
     consulta = _payload("hola mundo", temperature=0.1)
     qdrant.search_hits = [
-        HitFalso(0.99, {"model": "model-a", "params": relevant_params(almacenado), "entry": {}})
+        HitFalso(0.99, _almacenado("model-a", relevant_params(almacenado), {}))
     ]
     assert cache.lookup("model-a", consulta) is None
 
@@ -218,9 +236,9 @@ def test_query_points_only_client_can_return_cached_response(monkeypatch):
     class QueryClient:
         def query_points(self, **kwargs):
             assert kwargs["query"] == [1.0, 0.0]
-            return types.SimpleNamespace(points=[HitFalso(1.0, {
-                "model": "model-a", "params": relevant_params(payload), "entry": entry
-            })])
+            return types.SimpleNamespace(points=[HitFalso(1.0, _almacenado(
+                "model-a", relevant_params(payload), entry
+            ))])
     cache._client = QueryClient()
     assert cache.lookup("model-a", payload) == entry
 
@@ -229,9 +247,8 @@ def test_semantic_cache_ignores_corrupt_entry_and_uses_next_hit(monkeypatch):
     cache, qdrant = _cache_listo(monkeypatch)
     payload = _payload()
     good = {"response": {"id": "good"}}
-    qdrant.search_hits = [HitFalso(1.0, {
-        "model": "model-a", "params": relevant_params(payload), "entry": entry
-    }) for entry in [{"response": {}, "tokens_in": "broken"}, good]]
+    qdrant.search_hits = [HitFalso(1.0, _almacenado("model-a", relevant_params(payload), entry))
+                          for entry in [{"response": {}, "tokens_in": "broken"}, good]]
     assert cache.lookup("model-a", payload) == good
 
 

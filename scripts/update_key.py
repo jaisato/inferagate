@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import argparse
 
-from inferagate.db import ApiKey, init_db, make_engine, make_session_factory
+from inferagate.db import ApiKey, ensure_schema, make_engine, make_session_factory
 from inferagate.settings import Settings
 
 
@@ -31,7 +31,7 @@ def update_key(
     """
     settings = settings or Settings()
     engine = make_engine(settings.database_url)
-    init_db(engine)
+    ensure_schema(engine, auto_create=settings.db_auto_create)
     session_factory = make_session_factory(engine)
 
     with session_factory() as session:

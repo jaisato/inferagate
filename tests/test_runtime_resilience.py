@@ -1,5 +1,6 @@
-"""Fugas y resiliencia del runtime: candados de auth acotados a claves reales,
-reintento con cooldown de la caché semántica y cache de encoders thread-safe."""
+"""Fugas y resiliencia del runtime: candados del ledger acotados a claves
+reales, reintento con cooldown de la caché semántica y cache de encoders
+thread-safe."""
 
 from __future__ import annotations
 
@@ -9,21 +10,11 @@ import types
 from concurrent.futures import ThreadPoolExecutor
 
 from inferagate.api import openai_compat
-from inferagate.auth.middleware import AuthMiddleware
 from inferagate.cache.semantic import SemanticCache
 from inferagate.settings import Settings
 from tests.conftest import crear_clave
 from tests.test_breaker import RelojFalso
 from tests.test_semantic_cache import MODELS_FALSO, EmbedderFalso, QdrantFalso
-
-
-def _auth_middleware(app) -> AuthMiddleware:
-    """Localiza la instancia de AuthMiddleware en la pila ya construida."""
-    capa = app.middleware_stack
-    while capa is not None and not isinstance(capa, AuthMiddleware):
-        capa = getattr(capa, "app", None)
-    assert isinstance(capa, AuthMiddleware)
-    return capa
 
 
 async def test_invalid_tokens_do_not_grow_lock_dict(app, client):
@@ -32,33 +23,36 @@ async def test_invalid_tokens_do_not_grow_lock_dict(app, client):
             "/v1/models", headers={"Authorization": f"Bearer ig-invalida-{i}"}
         )
         assert r.status_code == 401
-    assert _auth_middleware(app)._locks == {}
+    assert app.state.budget._locks == {}
 
 
 async def test_locks_are_keyed_by_key_id(app, client):
     clave = crear_clave(app, name="ligera")
     r = await client.get("/v1/models", headers={"Authorization": f"Bearer {clave}"})
     assert r.status_code == 200
-    locks = _auth_middleware(app)._locks
+    locks = app.state.budget._locks
     assert len(locks) == 1
     assert all(isinstance(k, int) for k in locks)
 
 
 async def test_budget_check_still_serialized_per_key(app, client):
-    """El corte sigue viendo el gasto pendiente y reutiliza el mismo candado."""
+    """El corte ve el gasto en vuelo (reservado o pendiente) y reutiliza el candado."""
     clave = crear_clave(app, name="serial", budget=1.0)
     cabeceras = {"Authorization": f"Bearer {clave}"}
     assert (await client.get("/v1/models", headers=cabeceras)).status_code == 200
 
-    mw = _auth_middleware(app)
-    key_id = next(iter(mw._locks))
-    candado = mw._locks[key_id]
+    ledger = app.state.budget
+    key_id = next(iter(ledger._locks))
+    candado = ledger._locks[key_id]
 
-    app.state.pending_spend.add(key_id, 1.0)
+    reserva = await ledger.reserve(key_id, budget_eur=1.0, estimate_eur=1.0)
     assert (await client.get("/v1/models", headers=cabeceras)).status_code == 429
-    app.state.pending_spend.discard(key_id, 1.0)
+    reserva.release()
+    ledger.add_pending(key_id, 1.0)
+    assert (await client.get("/v1/models", headers=cabeceras)).status_code == 429
+    ledger.discard_pending(key_id, 1.0)
     assert (await client.get("/v1/models", headers=cabeceras)).status_code == 200
-    assert mw._locks[key_id] is candado  # mismo candado reutilizado por clave
+    assert ledger._locks[key_id] is candado  # mismo candado reutilizado por clave
 
 
 def test_semantic_cache_retries_after_cooldown(monkeypatch):

@@ -18,11 +18,12 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from inferagate import __version__
 from inferagate.api.openai_compat import Gateway
 from inferagate.api.openai_compat import router as api_router
-from inferagate.auth.middleware import AuthMiddleware, PendingSpend
+from inferagate.auth.budget import BudgetLedger
+from inferagate.auth.middleware import AuthMiddleware
 from inferagate.cache.exact import ExactCache
 from inferagate.cache.semantic import SemanticCache
 from inferagate.config import load_models_config, load_prices_config
-from inferagate.db import init_db, make_engine, make_session_factory
+from inferagate.db import ensure_schema, make_engine, make_session_factory
 from inferagate.routing.breaker import BreakerRegistry
 from inferagate.routing.router import Router
 from inferagate.settings import Settings
@@ -54,7 +55,7 @@ def create_app(
     setup_logging(settings.debug)
 
     engine = make_engine(settings.database_url)
-    init_db(engine)
+    ensure_schema(engine, auto_create=settings.db_auto_create)  # Alembic manda; ver db.py
     session_factory = make_session_factory(engine)
 
     models_cfg = load_models_config(settings.models_config_path)
@@ -74,8 +75,9 @@ def create_app(
         lifespan=lifespan,
     )
 
-    # Ledger compartido middleware ↔ gateway: gasto calculado pero aún no persistido.
-    pending_spend = PendingSpend()
+    # Ledger compartido middleware ↔ gateway: reservas de peticiones en vuelo y
+    # coste ya conocido pero aún no persistido.
+    budget = BudgetLedger(session_factory)
 
     gateway = Gateway(
         settings=settings,
@@ -83,6 +85,7 @@ def create_app(
         breakers=BreakerRegistry(
             failure_threshold=settings.breaker_failure_threshold,
             cooldown_seconds=settings.breaker_cooldown_seconds,
+            probe_timeout_seconds=settings.breaker_probe_timeout_seconds,
         ),
         pricebook=PriceBook(prices_cfg),
         exact_cache=ExactCache(
@@ -92,12 +95,12 @@ def create_app(
         semantic_cache=SemanticCache(settings),
         http_client=client,
         session_factory=session_factory,
-        pending_spend=pending_spend,
+        budget=budget,
     )
     app.state.gateway = gateway
     app.state.settings = settings
     app.state.session_factory = session_factory
-    app.state.pending_spend = pending_spend
+    app.state.budget = budget
 
     app.include_router(api_router)
 
@@ -117,7 +120,7 @@ def create_app(
         AuthMiddleware,
         session_factory=session_factory,
         warning_ratio=settings.budget_warning_ratio,
-        pending_spend=pending_spend,
+        ledger=budget,
     )
 
     return app

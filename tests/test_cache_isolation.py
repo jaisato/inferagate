@@ -121,10 +121,11 @@ async def test_semantic_cache_is_not_shared_between_api_keys(
     assert r_b2.headers["x-inferagate-cache"] == "hit-semantic"
     assert _contenido(r_b2) == "respuesta para B"
     qdrant = app.state.gateway.semantic_cache._client
-    # El filtro por clave viaja a Qdrant y el campo tiene índice de tenant.
-    assert qdrant.search_kwargs["query_filter"] == {
-        "must": [{"key": "scope", "match": {"value": _ambito(app, "tenant-b")}}]
-    }
+    # El filtro por clave viaja a Qdrant (junto al de caducidad) y el campo
+    # tiene índice de tenant.
+    condiciones = qdrant.search_kwargs["query_filter"]["must"]
+    assert condiciones[0] == {"key": "scope", "match": {"value": _ambito(app, "tenant-b")}}
+    assert condiciones[1]["key"] == "expires_at" and "gt" in condiciones[1]["range"]
     assert qdrant.payload_indexes[0]["field_name"] == "scope"
     assert qdrant.payload_indexes[0]["field_schema"]["is_tenant"] is True
 

@@ -9,26 +9,73 @@ payload tal cual (passthrough fiel del contrato OpenAI).
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import AsyncIterator
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
 
 from inferagate.config import BackendConfig
 
+# 4xx que describen el estado del backend, no un error del cliente: se tratan
+# como los 5xx (retry con backoff y fallback al siguiente backend).
+RETRYABLE_4XX = frozenset({408, 429})
+
+
+def is_retryable_status(status_code: int) -> bool:
+    return status_code >= 500 or status_code in RETRYABLE_4XX
+
+
+def parse_retry_after(valor: str | None, now: float | None = None) -> float | None:
+    """Segundos de espera de una cabecera Retry-After (delta o fecha HTTP).
+
+    None si falta o no se entiende. Nunca negativo.
+    """
+    if not valor:
+        return None
+    valor = valor.strip()
+    try:
+        return max(0.0, float(valor))
+    except ValueError:
+        pass
+    try:
+        fecha = parsedate_to_datetime(valor)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if fecha is None:
+        return None
+    ahora = time.time() if now is None else now
+    return max(0.0, fecha.timestamp() - ahora)
+
 
 class BackendHTTPError(Exception):
-    """Respuesta 5xx del backend (candidata a retry/fallback)."""
+    """Respuesta 5xx, 408 o 429 del backend (candidata a retry/fallback).
 
-    def __init__(self, backend: str, status_code: int, body: str = "") -> None:
+    `retry_after` son los segundos que pidió el backend (cabecera Retry-After)
+    o None; el executor decide si esperarlos o saltar al siguiente backend.
+    """
+
+    def __init__(
+        self,
+        backend: str,
+        status_code: int,
+        body: str = "",
+        retry_after: float | None = None,
+    ) -> None:
         self.backend = backend
         self.status_code = status_code
         self.body = body[:2000]
+        self.retry_after = retry_after
         super().__init__(f"{backend} devolvió HTTP {status_code}")
+
+    @classmethod
+    def from_response(cls, backend: str, status_code: int, body: str, headers) -> BackendHTTPError:
+        return cls(backend, status_code, body, parse_retry_after(headers.get("retry-after")))
 
 
 class BackendClientError(Exception):
-    """Respuesta 4xx del backend: se reenvía al cliente sin fallback."""
+    """Respuesta 4xx del backend (salvo 408/429): se reenvía sin fallback."""
 
     def __init__(self, backend: str, status_code: int, body: str) -> None:
         self.backend = backend
@@ -56,31 +103,35 @@ def prepare_payload(payload: dict[str, Any], backend: BackendConfig) -> dict[str
 async def chat_completions(
     client: httpx.AsyncClient, backend: BackendConfig, payload: dict[str, Any]
 ) -> httpx.Response:
-    """POST /chat/completions no-stream. 5xx → BackendHTTPError; 4xx se devuelve
-    tal cual (error del cliente: no tiene sentido reintentar ni hacer fallback)."""
+    """POST /chat/completions no-stream. 5xx/408/429 → BackendHTTPError; el
+    resto de 4xx se devuelve tal cual (error del cliente: ni retry ni fallback)."""
     resp = await client.post(
         f"{backend.base_url}/chat/completions",
         json=prepare_payload(payload, backend),
         headers=_headers(backend),
         timeout=backend.timeout,
     )
-    if resp.status_code >= 500:
-        raise BackendHTTPError(backend.name, resp.status_code, resp.text)
+    if is_retryable_status(resp.status_code):
+        raise BackendHTTPError.from_response(
+            backend.name, resp.status_code, resp.text, resp.headers
+        )
     return resp
 
 
 async def embeddings(
     client: httpx.AsyncClient, backend: BackendConfig, payload: dict[str, Any]
 ) -> httpx.Response:
-    """POST /embeddings (no-stream)."""
+    """POST /embeddings (no-stream). Misma política de errores que el chat."""
     resp = await client.post(
         f"{backend.base_url}/embeddings",
         json=prepare_payload(payload, backend),
         headers=_headers(backend),
         timeout=backend.timeout,
     )
-    if resp.status_code >= 500:
-        raise BackendHTTPError(backend.name, resp.status_code, resp.text)
+    if is_retryable_status(resp.status_code):
+        raise BackendHTTPError.from_response(
+            backend.name, resp.status_code, resp.text, resp.headers
+        )
     return resp
 
 
@@ -90,8 +141,8 @@ async def stream_chat_completions(
     """POST /chat/completions con stream=true; reenvía los `data:` SSE.
 
     Genera cada línea de datos SSE (sin el prefijo ``data: ``), incluida la
-    señal final ``[DONE]``. Si el backend responde 5xx antes del primer byte,
-    lanza BackendHTTPError (permite fallback al siguiente backend).
+    señal final ``[DONE]``. Si el backend responde 5xx/408/429 antes del primer
+    byte, lanza BackendHTTPError (permite fallback al siguiente backend).
     """
     async with client.stream(
         "POST",
@@ -100,9 +151,11 @@ async def stream_chat_completions(
         headers=_headers(backend),
         timeout=backend.timeout,
     ) as resp:
-        if resp.status_code >= 500:
+        if is_retryable_status(resp.status_code):
             texto = (await resp.aread()).decode("utf-8", errors="replace")
-            raise BackendHTTPError(backend.name, resp.status_code, texto)
+            raise BackendHTTPError.from_response(
+                backend.name, resp.status_code, texto, resp.headers
+            )
         if resp.status_code >= 400:
             # Error del cliente: se propaga el cuerpo como excepción específica.
             texto = (await resp.aread()).decode("utf-8", errors="replace")
