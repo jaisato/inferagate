@@ -1,11 +1,15 @@
-# Evals canarias contra el gateway del VPS cada 6 h (y bajo demanda).
+# Evals canarias contra el gateway del VPS. De momento solo bajo demanda.
 # Si la tasa de aciertos cae del umbral, se abre un issue con el informe.
 # Secrets necesarios: INFERAGATE_URL, INFERAGATE_API_KEY
 name: canary
 
 on:
-  schedule:
-    - cron: "0 */6 * * *"
+  # Sin ejecución programada: el repo aún no tiene los secrets INFERAGATE_URL e
+  # INFERAGATE_API_KEY, y desde el último cambio del compose el gateway solo
+  # escucha en 127.0.0.1, así que necesita un proxy delante para ser accesible.
+  # Cada ejecución fallaba. Con ambas cosas listas, reactívala descomentando:
+  # schedule:
+  #   - cron: "0 */6 * * *"
   workflow_dispatch:
     inputs:
       alias:
