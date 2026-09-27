@@ -563,3 +563,38 @@ async def test_sin_prompt_tokens_ficheros_en_linea_y_por_referencia(app, client,
         with app.state.session_factory() as session:
             fila = session.query(Usage).order_by(Usage.id.desc()).first()
         assert minimo <= fila.tokens_in <= maximo, fichero.keys()
+
+
+async def test_sin_prompt_tokens_cuenta_historial_del_asistente(app, client, clave):
+    """El historial del asistente ocupa prompt también fuera de `content`:
+    `refusal` y el razonamiento (`reasoning_content`, `reasoning`,
+    `reasoning_details`) se tokenizan; antes se ignoraban."""
+    largo = "No puedo ayudar con eso, pero puedo explicar el contexto general. " * 15
+    nulo = chat_response()
+    nulo["usage"] = {"prompt_tokens": None, "completion_tokens": 3}
+    variantes = [
+        {"refusal": largo},
+        {"reasoning_content": largo},
+        {"reasoning": largo},
+        {"reasoning_details": [{"type": "reasoning.text", "text": largo}]},
+    ]
+    filas = []
+    for i, extra in enumerate([{}] + variantes):
+        mensajes = [
+            {"role": "user", "content": f"Pregunta {i}"},
+            {"role": "assistant", "content": None, **extra},
+            {"role": "user", "content": "¿Y ahora?"},
+        ]
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("http://backend-a.test/v1/chat/completions").mock(
+                return_value=Response(200, json=nulo)
+            )
+            r = await client.post(
+                "/v1/chat/completions", json=_peticion(messages=mensajes), headers=_headers(clave)
+            )
+        assert r.status_code == 200
+        with app.state.session_factory() as session:
+            filas.append(session.query(Usage).order_by(Usage.id.desc()).first().tokens_in)
+    base, *con_extra = filas
+    for extra, tokens in zip(variantes, con_extra, strict=True):
+        assert tokens >= base + len(largo) // 8, extra.keys()

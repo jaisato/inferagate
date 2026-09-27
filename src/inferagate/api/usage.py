@@ -130,8 +130,10 @@ def _prompt(
     """Entrada facturable cuando no hay ``prompt_tokens``: (texto, tokens fijos).
 
     Además del ``content`` de cada mensaje cuenta lo que también ocupa prompt:
-    ``role``, ``name``, ``tool_call_id``, ``tool_calls``/``function_call`` de
-    los mensajes del asistente y las definiciones de herramientas del payload.
+    ``role``, ``name``, ``tool_call_id``, ``tool_calls``/``function_call``, y
+    del historial del asistente ``refusal``, el razonamiento
+    (``reasoning_content``/``reasoning``/``reasoning_details``) y el
+    ``audio`` previo; más las definiciones de herramientas del payload.
     Las partes multimodales (imágenes, audio, ficheros) van como tokens fijos o
     por bytes, sin tokenizar su base64. El enmarcado por mensaje lo añade
     :func:`estimate_prompt_tokens`.
@@ -141,7 +143,9 @@ def _prompt(
     for m in mensajes or []:
         if not isinstance(m, dict):
             continue
-        for campo in ("role", "content", "name", "tool_call_id", "tool_calls", "function_call"):
+        for campo in (
+            "role", "content", "name", "tool_call_id", "tool_calls", "function_call", "refusal",
+        ):
             if campo == "content":
                 texto, extra = _contenido(m.get(campo), tokens_fichero_ref)
                 fijos += extra
@@ -149,6 +153,19 @@ def _prompt(
                 texto = _texto(m.get(campo))
             if texto:
                 partes.append(texto)
+        partes.extend(_razonamiento_texto(m))
+        audio = m.get("audio")
+        if isinstance(audio, dict):
+            # Audio previo del asistente: transcripción como texto, datos por
+            # bytes (nunca su base64 tokenizado) o la referencia `id`.
+            if isinstance(audio.get("transcript"), str) and audio["transcript"]:
+                partes.append(audio["transcript"])
+            if isinstance(audio.get("data"), str) and audio["data"]:
+                fijos += _tokens_por_bytes(len(audio["data"]))
+            if isinstance(audio.get("id"), str):
+                partes.append(audio["id"])
+        elif audio is not None:
+            partes.append(_texto(audio))
     for campo in _CAMPOS_PROMPT:
         texto = _texto((payload or {}).get(campo))
         if texto:
