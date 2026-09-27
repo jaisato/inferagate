@@ -165,14 +165,20 @@ def estimate_tokens(text: str, model: str) -> int:
 def heuristic_tokens(text: str) -> int:
     """Estimación sin tokenizador, conservadora también fuera del ASCII.
 
-    ≈4 caracteres ASCII por token, pero cada carácter no ASCII (CJK, emoji,
-    acentos...) cuenta como un token entero: los tokenizadores BPE dedican a
-    esos caracteres uno o varios tokens, así que `len(text) // 4` los
-    infraestimaba hasta ~4× (o más con emoji de varios bytes).
+    ≈4 caracteres ASCII por token; lo no ASCII (CJK, emoji, acentos...)
+    cuenta un token por byte UTF-8. Un BPE a nivel de byte nunca necesita más
+    tokens que bytes, así que es una cota superior segura: con un token por
+    carácter, un emoji de 4 bytes (que puede ocupar hasta 4 tokens) se
+    infraestimaba. ``surrogatepass`` evita que un surrogate suelto lance.
     """
-    no_ascii = sum(1 for c in text if ord(c) > 127)
-    ascii_ = len(text) - no_ascii
-    return max(1, -(-ascii_ // 4) + no_ascii)
+    ascii_ = 0
+    bytes_no_ascii = 0
+    for c in text:
+        if ord(c) < 128:
+            ascii_ += 1
+        else:
+            bytes_no_ascii += len(c.encode("utf-8", "surrogatepass"))
+    return max(1, -(-ascii_ // 4) + bytes_no_ascii)
 
 
 def _ids_de_tokens(valor: Any) -> bool:

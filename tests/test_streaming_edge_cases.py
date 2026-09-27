@@ -196,14 +196,16 @@ def test_tiktoken_failure_falls_back_to_heuristic(monkeypatch):
 
 
 def test_heuristic_is_conservative_for_non_ascii(monkeypatch):
-    """Sin tiktoken, CJK y emoji cuentan un token por carácter (len // 4 los
-    infraestimaba ~4×); el ASCII sigue a ≈4 caracteres por token."""
+    """Sin tiktoken, lo no ASCII cuenta un token por byte UTF-8 (cota superior
+    de un BPE a nivel de byte): CJK 3 por carácter, emoji 4. `len // 4` y un
+    token por carácter los infraestimaban; el ASCII sigue a ≈4 chars/token."""
     monkeypatch.setitem(sys.modules, "tiktoken", None)
     monkeypatch.setattr(openai_compat, "_ENCODERS", {})
 
-    cjk = "你好世界，这是一个测试。" * 10  # 120 caracteres
-    emoji = "🎉🚀😀👍" * 25  # 100 caracteres
-    assert openai_compat.estimate_tokens(cjk, "m") >= len(cjk)
-    assert openai_compat.estimate_tokens(emoji, "m") >= len(emoji)
+    cjk = "你好世界，这是一个测试。" * 10  # 120 caracteres de 3 bytes
+    emoji = "🎉🚀😀👍" * 25  # 100 caracteres de 4 bytes
+    assert openai_compat.estimate_tokens(cjk, "m") == 3 * len(cjk)
+    assert openai_compat.estimate_tokens(emoji, "m") == 4 * len(emoji)
     assert openai_compat.estimate_tokens("x" * 41, "m") == 11  # ceil(41 / 4)
-    assert openai_compat.estimate_tokens("abcd€", "m") == 2  # 1 (ASCII) + 1 (€)
+    assert openai_compat.estimate_tokens("abcd€", "m") == 4  # 1 (ASCII) + 3 (€)
+    assert openai_compat.estimate_tokens("a\ud800", "m") == 4  # surrogate: no lanza
