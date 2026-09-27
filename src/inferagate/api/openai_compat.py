@@ -170,8 +170,8 @@ _ASCII_POR_TOKEN = 1.0
 def configure_heuristic(ascii_chars_per_token: float) -> None:
     """Fija la razón caracteres ASCII/token de :func:`heuristic_tokens`."""
     global _ASCII_POR_TOKEN
-    if not ascii_chars_per_token > 0:
-        raise ValueError("ascii_chars_per_token debe ser > 0")
+    if not (math.isfinite(ascii_chars_per_token) and 0 < ascii_chars_per_token <= 100):
+        raise ValueError("ascii_chars_per_token debe ser finito y estar en (0, 100]")
     _ASCII_POR_TOKEN = float(ascii_chars_per_token)
 
 

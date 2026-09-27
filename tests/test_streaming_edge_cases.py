@@ -285,3 +285,33 @@ def test_cotas_desde_entorno_rechazan_cero(monkeypatch, variable):
     monkeypatch.setenv(variable, "0")
     with pytest.raises(ValidationError):
         Settings()
+
+
+@pytest.mark.parametrize("malo", [float("inf"), "inf", "1e400", float("nan"), "nan", 101, "-inf"])
+def test_razon_ascii_debe_ser_finita_y_acotada(monkeypatch, malo):
+    """Una razón infinita (o enorme) daba ascii / inf = 0 tokens: presupuesto
+    saltado. Debe ser finita y estar en (0, 100]."""
+    from pydantic import ValidationError
+
+    from inferagate.settings import Settings
+
+    with pytest.raises(ValidationError):
+        Settings(budget_heuristic_ascii_chars_per_token=malo)
+    monkeypatch.setenv("IG_BUDGET_HEURISTIC_ASCII_CHARS_PER_TOKEN", str(malo))
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_razon_ascii_limites_validos():
+    from inferagate.settings import Settings
+
+    assert Settings(budget_heuristic_ascii_chars_per_token=100).budget_heuristic_ascii_chars_per_token == 100
+    assert Settings(budget_heuristic_ascii_chars_per_token=0.5).budget_heuristic_ascii_chars_per_token == 0.5
+
+
+@pytest.mark.parametrize("malo", [float("inf"), float("-inf"), float("nan"), 101, 0])
+def test_configure_heuristic_rechaza_no_finitos(monkeypatch, malo):
+    monkeypatch.setattr(openai_compat, "_ASCII_POR_TOKEN", 1.0)
+    with pytest.raises(ValueError):
+        openai_compat.configure_heuristic(malo)
+    assert openai_compat._ASCII_POR_TOKEN == 1.0

@@ -68,9 +68,9 @@ class Settings(BaseSettings):
     injection_block_threshold: float = 0.7  # score >= umbral dispara la acción
 
     # --- Presupuestos ---
-    # Las cotas de estimación (tokens) deben ser ≥ 1 y la razón ASCII > 0: un
-    # 0 o un negativo reservaría 0 (o menos) y la petición saltaría el
-    # presupuesto. Se valida al arrancar.
+    # Las cotas de estimación (tokens) deben ser ≥ 1 y la razón ASCII finita en
+    # (0, 100]: un 0, un negativo o una razón infinita reservaría 0 (o menos)
+    # y la petición saltaría el presupuesto. Se valida al arrancar.
     budget_warning_ratio: float = 0.8  # corte suave: cabecera de aviso
     default_monthly_budget_eur: float = 10.0
     # Tokens de salida supuestos al estimar el coste de una petición que no
@@ -97,7 +97,11 @@ class Settings(BaseSettings):
     # de un BPE a nivel de byte). Instalar el extra `tokens` (tiktoken) da
     # estimaciones ajustadas; subir la razón (p. ej. 4) también, a costa de
     # infraestimar texto de alta entropía.
-    budget_heuristic_ascii_chars_per_token: float = Field(default=1.0, gt=0)
+    # Rango (0, 100], finito: ningún tokenizador promedia más de 100 caracteres
+    # ASCII por token, y una razón enorme (o inf) anularía la estimación.
+    budget_heuristic_ascii_chars_per_token: float = Field(
+        default=1.0, gt=0, le=100, allow_inf_nan=False
+    )
 
     # --- Telemetría / privacidad ---
     log_prompts: bool = False  # privacy by default: nunca contenido salvo debug explícito
