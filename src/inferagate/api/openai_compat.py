@@ -320,26 +320,30 @@ class Gateway:
         )
 
     def _reserved_output_tokens(self, payload: dict[str, Any]) -> int:
-        """Tokens de salida reservados: max_completion_tokens (o max_tokens, o
-        IG_BUDGET_ESTIMATE_MAX_TOKENS) × n.
+        """Tokens de salida reservados: (texto + audio) × n por elección.
+
+        - texto: max_completion_tokens (o max_tokens, o
+          IG_BUDGET_ESTIMATE_MAX_TOKENS);
+        - audio: IG_BUDGET_ESTIMATE_AUDIO_TOKENS si se pide salida de audio
+          (``modalities`` con ``"audio"`` o parámetro ``audio``), 0 si no.
+
+        Se suman igual que los suma la liquidación sin usage
+        (:class:`CompletionEstimate`: texto de la elección + su audio, con la
+        cota de audio como suelo), así la reserva nunca queda por debajo de la
+        liquidación de una salida dentro de esos límites.
 
         También es el suelo de la salida liquidada cuando el backend no reporta
         ``completion_tokens``: el razonamiento oculto de los modelos de
         razonamiento no aparece en la respuesta y no se puede reconstruir, así
         que en ese caso se mantiene la reserva en vez de liberarla.
-
-        Si se pide salida de audio (``modalities`` con ``"audio"`` o parámetro
-        ``audio``), cada elección reserva al menos IG_BUDGET_ESTIMATE_AUDIO_TOKENS:
-        es el suelo con que se liquida el audio generado sin usage, y la
-        reserva no debe quedar por debajo de lo que luego se liquida.
         """
         limite = payload.get("max_completion_tokens")
         if limite is None:
             limite = payload.get("max_tokens")
-        tokens_out = _entero(limite, self.settings.budget_estimate_max_tokens)
+        por_eleccion = _entero(limite, self.settings.budget_estimate_max_tokens)
         if _pide_audio(payload):
-            tokens_out = max(tokens_out, self.settings.budget_estimate_audio_tokens)
-        return tokens_out * _entero(payload.get("n"), 1)
+            por_eleccion += self.settings.budget_estimate_audio_tokens
+        return por_eleccion * _entero(payload.get("n"), 1)
 
     def _estimate_embed(self, chain: list[BackendConfig], entrada: Any) -> float:
         tokens_in = estimate_embedding_tokens(entrada, chain[0].model, self._estimar)

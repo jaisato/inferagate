@@ -791,16 +791,18 @@ async def test_usage_anidado_no_finito_se_anula(app, client, clave):
 
 
 async def test_reserva_de_salida_con_audio_cubre_la_cota_de_audio(app, client, clave):
-    """Con salida de audio pedida, la reserva por elección no baja de la cota de
-    audio (el suelo con que se liquida), así reserva ≥ liquidación."""
+    """Con salida de audio pedida, cada elección reserva texto + cota de audio,
+    igual que la liquidación suma texto y audio: reserva ≥ liquidación."""
     gw = app.state.gateway
     cota = gw.settings.budget_estimate_audio_tokens
     base = {"max_tokens": 100, "n": 2}
     assert gw._reserved_output_tokens(base) == 200
-    assert gw._reserved_output_tokens({**base, "modalities": ["text", "audio"]}) == 2 * cota
+    assert gw._reserved_output_tokens({**base, "modalities": ["text", "audio"]}) == 2 * (
+        100 + cota
+    )
     assert gw._reserved_output_tokens(
         {**base, "audio": {"voice": "alloy", "format": "mp3"}}
-    ) == 2 * cota
+    ) == 2 * (100 + cota)
     assert gw._reserved_output_tokens({**base, "modalities": ["text"]}) == 200
     # Y la liquidación sin usage de un audio corto coincide con lo reservado.
     import base64
@@ -825,7 +827,7 @@ async def test_reserva_de_salida_con_audio_cubre_la_cota_de_audio(app, client, c
     assert r.status_code == 200
     with app.state.session_factory() as session:
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
-    assert fila.tokens_out == cota
+    assert fila.tokens_out == 100 + cota
 
 
 async def test_referencias_opacas_cuentan_la_cota(app, client, clave, monkeypatch):
@@ -958,3 +960,78 @@ async def test_imagen_por_teselas_de_su_cabecera_o_cota(app, client, clave, monk
     with app.state.session_factory() as session:
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
     assert 3333 <= fila.tokens_in <= 3333 + 40
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["no-stream", "stream"])
+@pytest.mark.parametrize("max_tokens", [None, 50], ids=["sin-max", "max50"])
+@pytest.mark.parametrize("n", [1, 3])
+@pytest.mark.parametrize("modalidad", ["texto", "audio", "texto+audio"])
+async def test_invariante_reserva_cubre_liquidacion_sin_usage(
+    app, client, clave, modalidad, n, max_tokens, stream
+):
+    """Para cada combinación de modalidad, n, max_tokens y streaming: la salida
+    más larga dentro de los límites (texto de `max_tokens` tokens y audio corto
+    por elección), sin usage del backend, nunca se liquida por encima de lo
+    reservado. Antes, texto+audio reservaba max(texto, audio) pero liquidaba
+    texto + audio."""
+    import base64
+
+    gw = app.state.gateway
+    ajustes = gw.settings
+    texto_max = max_tokens or ajustes.budget_estimate_max_tokens
+    pide_audio = "audio" in modalidad
+    con_texto = "texto" in modalidad
+    peticion = _peticion(messages=[{"role": "user", "content": f"{modalidad} {n} {max_tokens}"}])
+    peticion["n"] = n
+    if max_tokens is not None:
+        peticion["max_tokens"] = max_tokens
+    if pide_audio:
+        peticion["modalities"] = ["text", "audio"] if con_texto else ["audio"]
+        peticion["audio"] = {"voice": "alloy", "format": "mp3"}
+    reservado = gw._reserved_output_tokens(peticion)
+
+    # Salida máxima dentro de los límites: con la heurística por defecto (1
+    # token por carácter ASCII), `texto_max` caracteres son `texto_max` tokens.
+    corto = base64.b64encode(b"\x00" * 1_000).decode()  # muy por debajo de la cota
+    mensajes = []
+    for _ in range(n):
+        mensaje: dict = {"role": "assistant", "content": "x" * texto_max if con_texto else None}
+        if pide_audio:
+            mensaje["audio"] = {"id": "a", "data": corto}
+        mensajes.append(mensaje)
+
+    # La estimación de esa salida no supera la reserva (y la iguala en el peor caso).
+    from inferagate.api.usage import CompletionEstimate
+
+    estimacion = CompletionEstimate(gw._cotas())
+    for i, mensaje in enumerate(mensajes):
+        estimacion.add(mensaje, i)
+    estimado = estimacion.tokens("modelo-desconocido", gw._estimar)
+    assert estimado <= reservado
+    if con_texto and pide_audio:
+        assert estimado == reservado
+
+    if stream:
+        trozos = b""
+        for i, mensaje in enumerate(mensajes):
+            cuerpo_chunk = {"id": "c", "object": "chat.completion.chunk", "model": "model-a",
+                            "choices": [{"index": i, "delta": mensaje}]}
+            trozos += b"data: " + json.dumps(cuerpo_chunk).encode() + b"\n\n"
+        trozos += b"data: [DONE]\n\n"
+        respuesta = Response(200, content=trozos, headers={"content-type": "text/event-stream"})
+        peticion["stream"] = True
+    else:
+        cuerpo = chat_response()
+        cuerpo["choices"] = [
+            {"index": i, "message": m, "finish_reason": "stop"} for i, m in enumerate(mensajes)
+        ]
+        del cuerpo["usage"]
+        respuesta = Response(200, json=cuerpo)
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(return_value=respuesta)
+        r = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
+    assert r.status_code == 200
+    with app.state.session_factory() as session:
+        fila = session.query(Usage).order_by(Usage.id.desc()).first()
+    # Liquidación = max(estimación, reserva): igual a la reserva ⇔ estimación ≤ reserva.
+    assert fila.tokens_out == reservado

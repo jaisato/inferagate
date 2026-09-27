@@ -99,7 +99,8 @@ Otras decisiones de implementación:
   (persistido + en vuelo); además, antes de llamar al backend el gateway
   reserva el coste estimado de la petición (tokens de entrada reales ×
   `max_tokens` de salida, o `IG_BUDGET_ESTIMATE_MAX_TOKENS` si no se indica,
-  al precio del backend más caro de la cadena) bajo el candado de la clave.
+  más `IG_BUDGET_ESTIMATE_AUDIO_TOKENS` si se pide salida de audio, por cada
+  una de las `n` elecciones, al precio del backend más caro de la cadena) bajo el candado de la clave.
   Si la estimación no cabe responde `429 budget_insufficient` sin gastar; al
   terminar (también en streaming y si el cliente aborta) la reserva se
   liquida con el uso real. Si el backend no reporta `completion_tokens`, la
