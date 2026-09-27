@@ -139,7 +139,7 @@ def estimate_tokens(text: str, model: str) -> int:
     """Tokens del texto cuando el backend no reporta usage.
 
     Usa tiktoken si está instalado y conoce el modelo; si no, la heurística
-    ≈4 chars/token de siempre.
+    :func:`heuristic_tokens`.
     """
     encoder = _encoder(model)
     if encoder is not None:
@@ -150,7 +150,20 @@ def estimate_tokens(text: str, model: str) -> int:
             return max(1, len(encoder.encode(text, disallowed_special=())))
         except Exception:  # noqa: BLE001 - estimar nunca debe romper la petición
             logger.warning("tiktoken no pudo tokenizar; se usa la heurística")
-    return max(1, len(text) // 4)
+    return heuristic_tokens(text)
+
+
+def heuristic_tokens(text: str) -> int:
+    """Estimación sin tokenizador, conservadora también fuera del ASCII.
+
+    ≈4 caracteres ASCII por token, pero cada carácter no ASCII (CJK, emoji,
+    acentos...) cuenta como un token entero: los tokenizadores BPE dedican a
+    esos caracteres uno o varios tokens, así que `len(text) // 4` los
+    infraestimaba hasta ~4× (o más con emoji de varios bytes).
+    """
+    no_ascii = sum(1 for c in text if ord(c) > 127)
+    ascii_ = len(text) - no_ascii
+    return max(1, -(-ascii_ // 4) + no_ascii)
 
 
 def _ids_de_tokens(valor: Any) -> bool:

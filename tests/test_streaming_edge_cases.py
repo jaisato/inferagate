@@ -45,10 +45,12 @@ def _peticion(contenido: str = "Saluda") -> dict:
 
 
 def _entrada_estimada(contenido: str) -> int:
-    """Estimación de un único mensaje de usuario con la heurística de 4 chars/token:
+    """Estimación de un único mensaje de usuario con la heurística sin tokenizador:
     texto facturable (rol + contenido) más el enmarcado de la plantilla."""
     texto = f"user {contenido}"
-    return max(1, len(texto) // 4) + TOKENS_POR_MENSAJE + TOKENS_CEBADO_RESPUESTA
+    return (
+        openai_compat.heuristic_tokens(texto) + TOKENS_POR_MENSAJE + TOKENS_CEBADO_RESPUESTA
+    )
 
 
 def _datos_sse(texto: str) -> list[str]:
@@ -104,7 +106,7 @@ async def test_streaming_usage_missing_estimates_from_original_messages(app, cli
     assert r.status_code == 200
     fila = _ultima_fila(app)
     assert fila.tokens_in == _entrada_estimada(contenido)
-    assert fila.tokens_out == max(1, len("Hola mundo") // 4)
+    assert fila.tokens_out == 3  # "Hola mundo": ceil(10 / 4)
 
 
 async def test_estimation_uses_pre_guardrail_messages(app, client):
@@ -189,3 +191,17 @@ def test_tiktoken_failure_falls_back_to_heuristic(monkeypatch):
     monkeypatch.setattr(openai_compat, "_ENCODERS", {})
 
     assert openai_compat.estimate_tokens("x" * 40, "modelo") == 10
+
+
+def test_heuristic_is_conservative_for_non_ascii(monkeypatch):
+    """Sin tiktoken, CJK y emoji cuentan un token por carácter (len // 4 los
+    infraestimaba ~4×); el ASCII sigue a ≈4 caracteres por token."""
+    monkeypatch.setitem(sys.modules, "tiktoken", None)
+    monkeypatch.setattr(openai_compat, "_ENCODERS", {})
+
+    cjk = "你好世界，这是一个测试。" * 10  # 120 caracteres
+    emoji = "🎉🚀😀👍" * 25  # 100 caracteres
+    assert openai_compat.estimate_tokens(cjk, "m") >= len(cjk)
+    assert openai_compat.estimate_tokens(emoji, "m") >= len(emoji)
+    assert openai_compat.estimate_tokens("x" * 41, "m") == 11  # ceil(41 / 4)
+    assert openai_compat.estimate_tokens("abcd€", "m") == 2  # 1 (ASCII) + 1 (€)

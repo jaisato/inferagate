@@ -160,9 +160,9 @@ async def test_estimate_uses_max_tokens_and_priciest_backend_in_chain(app):
     gw = app.state.gateway
     chain, _ = gw.router.chain_for("fast")  # model-a (1/2 €) y model-b (0.5/1.5 €)
     mensajes = [{"role": "user", "content": _PROMPT_40}]
-    # Entrada: "user " + 40 chars → 11 tokens (4 chars/token) + 4 de enmarcado
-    # del mensaje + 3 de cebado de la respuesta = 18 tokens a 1 €/1M.
-    entrada = 18e-6
+    # Entrada: "user " + 40 chars → ceil(45 / 4) = 12 tokens + 4 de enmarcado
+    # del mensaje + 3 de cebado de la respuesta = 19 tokens a 1 €/1M.
+    entrada = 19e-6
     assert gw._estimate_chat(chain, {"max_tokens": 1000}, mensajes) == pytest.approx(
         entrada + 1000 * 2e-6
     )
