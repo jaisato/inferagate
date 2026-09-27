@@ -136,24 +136,28 @@ def _tokens_audio(caracteres_base64: int, cota: int) -> int:
 
 
 def _parte_fichero(parte: dict[str, Any], tokens_ref: int) -> int:
+    """`file` (datos en `file`) o `input_file` (datos en la propia parte)."""
     fichero = parte.get("file")
     if not isinstance(fichero, dict):
-        return tokens_ref
+        fichero = parte
     datos = fichero.get("file_data")
     if isinstance(datos, str) and datos:
         bytes_ = len(_base64_de(datos)) * 3 // 4
         return max(tokens_ref, -(-bytes_ // FICHERO_BYTES_POR_TOKEN))
-    return tokens_ref  # referencia opaca (file_id): tamaño desconocido
+    # Referencia opaca (file_id, file_url...): tamaño desconocido → la cota.
+    return tokens_ref
 
 
 def _parte_no_textual(parte: dict[str, Any], cotas: Cotas) -> int:
     """Tokens fijos/por bytes de una parte de contenido que no es texto."""
     tipo = parte.get("type")
-    if tipo == "file":
+    if tipo in _TIPOS_FICHERO:
         return _parte_fichero(parte, cotas.fichero)
-    if tipo == "image_url":
-        imagen = parte.get("image_url")
-        detalle = imagen.get("detail") if isinstance(imagen, dict) else None
+    if tipo in _TIPOS_IMAGEN:
+        # URL, data: URI o referencia opaca (file_id): la regla de teselas no
+        # depende de cómo llega la imagen, así que la cota vale para todas.
+        imagen = parte.get(tipo)
+        detalle = (imagen if isinstance(imagen, dict) else parte).get("detail")
         return TOKENS_IMAGEN_LOW if detalle == "low" else TOKENS_IMAGEN_HIGH
     if tipo == "input_audio":
         audio = parte.get("input_audio")
@@ -166,7 +170,9 @@ def _parte_no_textual(parte: dict[str, Any], cotas: Cotas) -> int:
 
 # Partes de contenido con carga binaria (estimación fija o por bytes) y campos
 # de texto de las demás partes (text, refusal, ...), que se tokenizan.
-_TIPOS_BINARIOS = frozenset({"image_url", "input_audio", "file"})
+_TIPOS_FICHERO = frozenset({"file", "input_file"})
+_TIPOS_IMAGEN = frozenset({"image_url", "image_file", "input_image"})
+_TIPOS_BINARIOS = _TIPOS_FICHERO | _TIPOS_IMAGEN | {"input_audio"}
 _CAMPOS_TEXTO_PARTE = ("text", "refusal", "transcript")
 
 
@@ -230,12 +236,16 @@ def _prompt(
         partes.extend(_razonamiento_texto(m))
         audio = m.get("audio")
         if isinstance(audio, dict):
-            # Audio previo del asistente: transcripción como texto, datos por
-            # bytes (nunca su base64 tokenizado) o la referencia `id`.
+            # Audio previo del asistente: transcripción como texto; datos por
+            # bytes (nunca su base64 tokenizado) con la cota de audio; y una
+            # referencia opaca `{"id": ...}` sin datos, que el backend resuelve
+            # al audio completo de duración desconocida, también la cota.
             if isinstance(audio.get("transcript"), str) and audio["transcript"]:
                 partes.append(audio["transcript"])
             if isinstance(audio.get("data"), str) and audio["data"]:
                 fijos += _tokens_audio(len(audio["data"]), cotas.audio)
+            elif isinstance(audio.get("id"), str) and audio["id"]:
+                fijos += cotas.audio
             if isinstance(audio.get("id"), str):
                 partes.append(audio["id"])
         elif audio is not None:

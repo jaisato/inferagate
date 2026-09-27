@@ -826,3 +826,61 @@ async def test_reserva_de_salida_con_audio_cubre_la_cota_de_audio(app, client, c
     with app.state.session_factory() as session:
         fila = session.query(Usage).order_by(Usage.id.desc()).first()
     assert fila.tokens_out == cota
+
+
+async def test_referencias_opacas_cuentan_la_cota(app, client, clave, monkeypatch):
+    """Referencias sin datos (audio previo por `id`, `input_file` con file_id,
+    imágenes por file_id) cuentan la cota conservadora, no el texto del id."""
+    from inferagate.api.usage import TOKENS_IMAGEN_HIGH
+
+    monkeypatch.setattr(app.state.gateway.settings, "budget_estimate_audio_tokens", 3000)
+    monkeypatch.setattr(app.state.gateway.settings, "budget_estimate_file_ref_tokens", 5000)
+    nulo = chat_response()
+    nulo["usage"] = {"prompt_tokens": None, "completion_tokens": 3}
+    casos = [
+        (
+            [
+                {"role": "user", "content": "Habla"},
+                {"role": "assistant", "content": None, "audio": {"id": "audio_abc123"}},
+                {"role": "user", "content": "Otra vez"},
+            ],
+            3000,
+        ),
+        (
+            [{"role": "user", "content": [
+                {"type": "input_file", "file_id": "file-abc123"},
+            ]}],
+            5000,
+        ),
+        (
+            [{"role": "user", "content": [
+                {"type": "input_file", "file_url": "https://example.com/doc.pdf"},
+            ]}],
+            5000,
+        ),
+        (
+            [{"role": "user", "content": [
+                {"type": "image_file", "image_file": {"file_id": "file-img"}},
+            ]}],
+            TOKENS_IMAGEN_HIGH,
+        ),
+        (
+            [{"role": "user", "content": [
+                {"type": "input_image", "file_id": "file-img2", "detail": "auto"},
+            ]}],
+            TOKENS_IMAGEN_HIGH,
+        ),
+    ]
+    for i, (mensajes, minimo) in enumerate(casos):
+        mensajes = [*mensajes, {"role": "user", "content": f"caso {i}"}]
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post("http://backend-a.test/v1/chat/completions").mock(
+                return_value=Response(200, json=nulo)
+            )
+            r = await client.post(
+                "/v1/chat/completions", json=_peticion(messages=mensajes), headers=_headers(clave)
+            )
+        assert r.status_code == 200
+        with app.state.session_factory() as session:
+            fila = session.query(Usage).order_by(Usage.id.desc()).first()
+        assert minimo <= fila.tokens_in <= minimo + 80, (i, fila.tokens_in)
