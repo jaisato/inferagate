@@ -19,7 +19,13 @@ import httpx
 from sse_starlette.sse import EventSourceResponse
 
 from inferagate.api.execution import BackendExecutor
-from inferagate.api.usage import UsageRecorder
+from inferagate.api.usage import (
+    COTAS_POR_DEFECTO,
+    Cotas,
+    UsageRecorder,
+    estimate_prompt_tokens,
+    reported_tokens,
+)
 from inferagate.auth.budget import Reservation
 from inferagate.auth.middleware import AuthContext
 from inferagate.config import BackendConfig
@@ -90,6 +96,9 @@ class StreamRelay:
         mensajes_originales: list[dict[str, Any]],
         permiso: BreakerPermit,
         reserva: Reservation,
+        payload: dict[str, Any] | None = None,
+        tokens_out_reservados: int = 0,
+        cotas: Cotas = COTAS_POR_DEFECTO,
     ):
         """Reenvía los chunks SSE tal cual, acumulando usage/telemetría.
 
@@ -98,9 +107,10 @@ class StreamRelay:
         y la señal final [DONE] para poder distinguir el truncamiento.
         La reserva se liquida con el coste real en el `finally`, también si
         el cliente aborta a mitad (CancelledError atraviesa el generador).
+        Sin ``completion_tokens`` la salida se liquida exactamente a
+        ``tokens_out_reservados``: nunca supera la reserva.
         """
         uso: dict[str, int] | None = None
-        partes_out: list[str] = []
         ok = True
 
         def _procesar(chunk: str) -> None:
@@ -113,11 +123,6 @@ class StreamRelay:
                 return
             if isinstance(data.get("usage"), dict):
                 uso = data["usage"]
-            for eleccion in data.get("choices") or []:
-                delta = eleccion.get("delta") or {}
-                contenido = delta.get("content")
-                if isinstance(contenido, str):
-                    partes_out.append(contenido)
 
         try:
             _procesar(primero)
@@ -146,16 +151,23 @@ class StreamRelay:
             latencia = time.perf_counter() - t0
             if ok:
                 self.executor.success(backend, permiso)
-            if uso:
-                tokens_in = int(uso.get("prompt_tokens", 0))
-                tokens_out = int(uso.get("completion_tokens", 0))
-            else:
-                texto_entrada = " ".join(
-                    str(m.get("content", "")) for m in mensajes_originales
+            # Campo a campo: un usage parcial o con `null` no debe facturar 0
+            # ni reventar el `finally` con un int(None).
+            tokens_in = reported_tokens(uso, "prompt_tokens")
+            if tokens_in is None:
+                tokens_in = estimate_prompt_tokens(
+                    mensajes_originales,
+                    payload,
+                    backend.model,
+                    self._estimar,
+                    cotas,
                 )
-                texto_salida = "".join(partes_out)
-                tokens_in = self._estimar(texto_entrada, backend.model)
-                tokens_out = self._estimar(texto_salida, backend.model) if texto_salida else 0
+            tokens_out = reported_tokens(uso, "completion_tokens")
+            if tokens_out is None:
+                # Sin completion_tokens se liquida exactamente la salida
+                # reservada: techo (el backend aplica el límite) y suelo
+                # (razonamiento oculto); ver Gateway._reserved_output_tokens.
+                tokens_out = tokens_out_reservados
             coste = self.pricebook.cost_eur(backend.model, tokens_in, tokens_out)
             self.usage.observe(
                 alias,

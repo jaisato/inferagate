@@ -12,11 +12,13 @@ de llamar al backend) y `StreamRelay` (reenvío SSE con contabilidad).
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import math
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -26,7 +28,14 @@ from fastapi.responses import JSONResponse, Response
 
 from inferagate.api.execution import BackendExecutor
 from inferagate.api.streaming import GuardedStreamResponse, StreamRelay
-from inferagate.api.usage import UsageRecorder
+from inferagate.api.usage import (
+    MAX_TOKENS_REPORTADOS,
+    Cotas,
+    UsageRecorder,
+    estimate_prompt_tokens,
+    reported_tokens,
+    sanitize_usage,
+)
 from inferagate.auth.budget import BudgetExceeded, BudgetLedger, Reservation
 from inferagate.auth.middleware import AuthContext
 from inferagate.cache.exact import build_key, should_cache
@@ -42,6 +51,7 @@ from inferagate.routing.providers.openai_like import (
     embeddings,
 )
 from inferagate.routing.router import UnknownAliasError
+from inferagate.settings import RAZON_ASCII_MAX, RAZON_ASCII_MIN
 from inferagate.telemetry import metrics
 
 logger = logging.getLogger("inferagate.api")
@@ -94,13 +104,29 @@ def _budget_error(auth: AuthContext, exc: BudgetExceeded) -> JSONResponse:
     )
 
 
+def _pide_audio(payload: dict[str, Any]) -> bool:
+    """True si la petición pide salida de audio (modalities o parámetro audio)."""
+    modalidades = payload.get("modalities")
+    return (isinstance(modalidades, list) and "audio" in modalidades) or bool(
+        payload.get("audio")
+    )
+
+
 def _entero(valor: Any, defecto: int) -> int:
-    """Entero positivo del payload o el valor por defecto (nunca lanza)."""
+    """Entero positivo del payload o el valor por defecto (nunca lanza).
+
+    Acotado a ``MAX_TOKENS_REPORTADOS``: un ``max_tokens``/``n`` enorme del
+    cliente (``10**400``, o ``1e400`` que llega como inf) desbordaba el cálculo
+    de coste en float con un 500; acotado, la reserva simplemente no cabe
+    (429 budget_insufficient).
+    """
     try:
         n = int(valor)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return defecto
-    return n if n > 0 else defecto
+    if n <= 0:
+        return defecto
+    return min(n, MAX_TOKENS_REPORTADOS)
 
 
 # Cache de encoders tiktoken por modelo; None = tiktoken ausente o modelo
@@ -129,16 +155,98 @@ def _encoder(modelo: str):
         return _ENCODERS[modelo]
 
 
-def estimate_tokens(text: str, model: str) -> int:
+RAZON_ASCII_POR_DEFECTO = 1.0  # un token por byte: la cota segura
+
+
+def validate_ascii_ratio(ascii_chars_per_token: float) -> float:
+    """Valida la razón caracteres ASCII/token: finita y en [0.1, 100].
+
+    Por debajo de 0.1 no tiene sentido (1.0 ya es un token por byte) y una razón
+    diminuta (5e-324) hace ``ascii / razón`` infinito y desborda ``math.ceil``.
+    """
+    if not (
+        math.isfinite(ascii_chars_per_token)
+        and RAZON_ASCII_MIN <= ascii_chars_per_token <= RAZON_ASCII_MAX
+    ):
+        raise ValueError(
+            f"ascii_chars_per_token debe ser finito y estar en "
+            f"[{RAZON_ASCII_MIN}, {RAZON_ASCII_MAX}]"
+        )
+    return float(ascii_chars_per_token)
+
+
+def estimate_tokens(
+    text: str, model: str, ascii_chars_per_token: float = RAZON_ASCII_POR_DEFECTO
+) -> int:
     """Tokens del texto cuando el backend no reporta usage.
 
     Usa tiktoken si está instalado y conoce el modelo; si no, la heurística
-    ≈4 chars/token de siempre.
+    :func:`heuristic_tokens` con la razón ASCII indicada (cada gateway pasa la
+    suya, sin estado global).
     """
     encoder = _encoder(model)
     if encoder is not None:
-        return max(1, len(encoder.encode(text)))
-    return max(1, len(text) // 4)
+        try:
+            # El texto viene del cliente o del backend (mensajes, tools,
+            # response_format...): «<|endoftext|>» y demás tokens especiales
+            # se cuentan como texto normal en vez de hacer lanzar a tiktoken.
+            return max(1, len(encoder.encode(text, disallowed_special=())))
+        except Exception:  # noqa: BLE001 - estimar nunca debe romper la petición
+            logger.warning("tiktoken no pudo tokenizar; se usa la heurística")
+    return heuristic_tokens(text, ascii_chars_per_token)
+
+
+def heuristic_tokens(
+    text: str, ascii_chars_per_token: float = RAZON_ASCII_POR_DEFECTO
+) -> int:
+    """Estimación sin tokenizador (tiktoken ausente o modelo desconocido).
+
+    Sobreestima a propósito: un BPE a nivel de byte nunca necesita más tokens
+    que bytes, así que por defecto cuenta un token por byte UTF-8. El ASCII
+    usa ``ascii_chars_per_token`` (IG_BUDGET_HEURISTIC_ASCII_CHARS_PER_TOKEN;
+    1.0 = un token por carácter; ≈4 es lo típico en inglés, pero texto de alta
+    entropía como base64, hashes o código minificado lo infraestimaba). Lo no
+    ASCII (CJK, emoji...) siempre cuenta un token por byte UTF-8.
+    ``surrogatepass`` evita que un surrogate suelto lance.
+    """
+    ascii_ = 0
+    bytes_no_ascii = 0
+    for c in text:
+        if ord(c) < 128:
+            ascii_ += 1
+        else:
+            bytes_no_ascii += len(c.encode("utf-8", "surrogatepass"))
+    return max(1, math.ceil(ascii_ / ascii_chars_per_token) + bytes_no_ascii)
+
+
+def _ids_de_tokens(valor: Any) -> bool:
+    return isinstance(valor, list) and all(
+        isinstance(t, int) and not isinstance(t, bool) for t in valor
+    )
+
+
+def estimate_embedding_tokens(
+    entrada: Any, model: str, estimador: Callable[[str, str], int] = estimate_tokens
+) -> int:
+    """Tokens de la entrada de /v1/embeddings cuando el backend no reporta usage.
+
+    La entrada puede venir ya tokenizada (lista de IDs o lista de listas de
+    IDs): entonces se cuentan los IDs; tokenizar su texto decimal
+    («1234, 5678») no tiene relación con los tokens reales.
+    """
+    if _ids_de_tokens(entrada) and entrada:
+        return len(entrada)
+    elementos = entrada if isinstance(entrada, list) else [entrada]
+    ids = 0
+    textos: list[str] = []
+    for elemento in elementos:
+        if _ids_de_tokens(elemento):
+            ids += len(elemento)
+        else:
+            textos.append(str(elemento))
+    if not textos:
+        return max(1, ids)
+    return ids + estimador(" ".join(textos), model)
 
 
 class Gateway:
@@ -172,7 +280,20 @@ class Gateway:
             settings.retry_backoff_base,
             settings.retry_after_max_seconds,
         )
-        self.stream_relay = StreamRelay(self.executor, self.usage, pricebook, estimate_tokens)
+        # Estimador propio de este gateway: la razón ASCII viaja con él (sin
+        # estado global), así dos apps en un proceso no se pisan.
+        self._estimar: Callable[[str, str], int] = functools.partial(
+            estimate_tokens,
+            ascii_chars_per_token=validate_ascii_ratio(
+                settings.budget_heuristic_ascii_chars_per_token
+            ),
+        )
+        self.stream_relay = StreamRelay(
+            self.executor,
+            self.usage,
+            pricebook,
+            self._estimar,
+        )
 
     # ------------------------------------------------------------------ utils
 
@@ -194,28 +315,79 @@ class Gateway:
 
     # ------------------------------------------------------------ presupuesto
 
-    def _estimate_cost(
-        self, chain: list[BackendConfig], texto_entrada: str, tokens_out: int
-    ) -> float:
-        """Cota superior del coste: el backend más caro de la cadena de fallback."""
-        tokens_in = estimate_tokens(texto_entrada, chain[0].model)
-        return max(self.pricebook.cost_eur(b.model, tokens_in, tokens_out) for b in chain)
-
     def _estimate_chat(
         self, chain: list[BackendConfig], payload: dict[str, Any], mensajes: list[dict[str, Any]]
     ) -> float:
-        """Coste estimado de un chat: tokens de entrada reales × max_tokens de salida."""
-        texto = " ".join(str(m.get("content", "")) for m in mensajes if isinstance(m, dict))
+        """Cota superior del coste de un chat en el backend más caro de la cadena:
+        tokens de entrada estimados × max_tokens de salida."""
+        tokens_in = estimate_prompt_tokens(
+            mensajes,
+            payload,
+            chain[0].model,
+            self._estimar,
+            self._cotas(),
+        )
+        tokens_out = self._reserved_output_tokens(payload)
+        return max(self.pricebook.cost_eur(b.model, tokens_in, tokens_out) for b in chain)
+
+    def _cotas(self) -> Cotas:
+        """Cotas de ficheros y audio configuradas (leídas en cada petición)."""
+        return Cotas(
+            fichero=self.settings.budget_estimate_file_ref_tokens,
+            audio=self.settings.budget_estimate_audio_tokens,
+            imagen=self.settings.budget_estimate_image_tokens,
+        )
+
+    def _reserved_output_tokens(self, payload: dict[str, Any]) -> int:
+        """Tokens de salida reservados: (texto + audio) × n por elección.
+
+        - texto: max_completion_tokens (o max_tokens, o
+          IG_BUDGET_ESTIMATE_MAX_TOKENS, que entonces se inyecta en la petición
+          reenviada como límite real; ver :meth:`_payload_backend`);
+        - audio: IG_BUDGET_ESTIMATE_AUDIO_TOKENS si se pide salida de audio
+          (``modalities`` con ``"audio"`` o parámetro ``audio``), 0 si no.
+
+        Cuando el backend no reporta ``completion_tokens`` la salida se liquida
+        exactamente a este valor, por construcción:
+        - es el techo: el backend aplica el límite de salida de la petición, así
+          que no puede generar más; estimar la salida visible (heurística de un
+          token por byte, audio por bytes) la sobrestimaba varias veces;
+        - es el suelo: el razonamiento oculto de los modelos de razonamiento no
+          aparece en la respuesta y no se puede reconstruir.
+        Así la liquidación nunca supera la reserva. Si el backend sí reporta
+        usage, se factura lo reportado (autoritativo), que solo puede superar la
+        reserva si el backend ignora el límite.
+        """
         limite = payload.get("max_completion_tokens")
         if limite is None:
             limite = payload.get("max_tokens")
-        tokens_out = _entero(limite, self.settings.budget_estimate_max_tokens)
-        return self._estimate_cost(chain, texto, tokens_out * _entero(payload.get("n"), 1))
+        por_eleccion = _entero(limite, self.settings.budget_estimate_max_tokens)
+        if _pide_audio(payload):
+            por_eleccion += self.settings.budget_estimate_audio_tokens
+        return por_eleccion * _entero(payload.get("n"), 1)
+
+    def _payload_backend(
+        self, payload: dict[str, Any], backend: BackendConfig
+    ) -> dict[str, Any]:
+        """Petición a reenviar: si el cliente no fija límite de salida, se
+        inyecta IG_BUDGET_ESTIMATE_MAX_TOKENS (+ la cota de audio si se pide
+        salida de audio) por elección, para que la reserva sea un límite que el
+        backend aplica de verdad. El parámetro es ``injected_limit_param`` del
+        backend o, si no lo fija, IG_BUDGET_INJECTED_LIMIT_PARAM ("max_tokens"
+        por defecto; "max_completion_tokens" para modelos de razonamiento de
+        OpenAI). Si el cliente ya envía cualquiera de los dos no se inyecta
+        nada. La contabilidad usa el payload original."""
+        if any(payload.get(campo) is not None for campo in ("max_tokens", "max_completion_tokens")):
+            return payload
+        limite = self.settings.budget_estimate_max_tokens
+        if _pide_audio(payload):
+            limite += self.settings.budget_estimate_audio_tokens
+        parametro = backend.injected_limit_param or self.settings.budget_injected_limit_param
+        return {**payload, parametro: limite}
 
     def _estimate_embed(self, chain: list[BackendConfig], entrada: Any) -> float:
-        textos = entrada if isinstance(entrada, list) else [entrada]
-        texto = " ".join(str(t) for t in textos)
-        return self._estimate_cost(chain, texto, 0)
+        tokens_in = estimate_embedding_tokens(entrada, chain[0].model, self._estimar)
+        return max(self.pricebook.cost_eur(b.model, tokens_in, 0) for b in chain)
 
     async def _reservar(self, auth: AuthContext, estimacion: float) -> Reservation:
         return await self.budget.reserve(
@@ -313,7 +485,7 @@ class Gateway:
             return _budget_error(auth, exc)
         try:
             return await self._chat_backends(
-                alias, chain, ab_group, payload, auth, cacheable, reserva
+                alias, chain, ab_group, payload, auth, cacheable, reserva, mensajes_originales
             )
         finally:
             reserva.release()  # no-op si se liquidó con el coste real
@@ -327,6 +499,7 @@ class Gateway:
         auth: AuthContext,
         cacheable: bool,
         reserva: Reservation,
+        mensajes_originales: list[dict[str, Any]] | None = None,
     ) -> Response:
         intentado = False
         fallos: list[Exception] = []
@@ -339,7 +512,10 @@ class Gateway:
             t0 = time.perf_counter()
             try:
                 resp = await self.executor.with_retries(
-                    lambda b=backend: chat_completions(self.http, b, payload), backend
+                    lambda b=backend: chat_completions(
+                        self.http, b, self._payload_backend(payload, b)
+                    ),
+                    backend,
                 )
                 self.executor.success(backend, permiso)
             except (httpx.TransportError, BackendHTTPError) as exc:
@@ -364,10 +540,24 @@ class Gateway:
                     cuerpo = {"error": {"message": resp.text, "type": "upstream_error"}}
                 return JSONResponse(cuerpo, status_code=resp.status_code)
 
-            data = resp.json()
-            uso = data.get("usage") or {}
-            tokens_in = int(uso.get("prompt_tokens", 0))
-            tokens_out = int(uso.get("completion_tokens", 0))
+            data = sanitize_usage(resp.json())
+            uso = data.get("usage") if isinstance(data, dict) else None
+            # Sin usage reportado se estima (como en streaming): facturar 0
+            # dejaba esas peticiones gratis y fuera del presupuesto.
+            tokens_in = reported_tokens(uso, "prompt_tokens")
+            if tokens_in is None:
+                tokens_in = estimate_prompt_tokens(
+                    mensajes_originales or payload.get("messages"),
+                    payload,
+                    backend.model,
+                    self._estimar,
+                    self._cotas(),
+                )
+            tokens_out = reported_tokens(uso, "completion_tokens")
+            if tokens_out is None:
+                # Sin completion_tokens se liquida exactamente la salida
+                # reservada (ver _reserved_output_tokens).
+                tokens_out = self._reserved_output_tokens(payload)
             coste = self.pricebook.cost_eur(backend.model, tokens_in, tokens_out)
 
             self.usage.observe(
@@ -476,7 +666,9 @@ class Gateway:
             intentado = True
             entregado = False  # el permiso pasa al relay al devolver el SSE
             try:
-                agen, primero = await self.stream_relay.open(self.http, backend, payload)
+                agen, primero = await self.stream_relay.open(
+                    self.http, backend, self._payload_backend(payload, backend)
+                )
             except BackendClientError as exc:
                 try:
                     cuerpo = json.loads(exc.body)
@@ -499,7 +691,8 @@ class Gateway:
 
                 generador = self.stream_relay.relay(
                     alias, backend, ab_group, auth, agen, primero, t0, mensajes_originales,
-                    permiso, reserva,
+                    permiso, reserva, payload, self._reserved_output_tokens(payload),
+                    self._cotas(),
                 )
 
                 def _cerrar(b: BackendConfig = backend, p: BreakerPermit = permiso) -> None:
@@ -562,7 +755,9 @@ class Gateway:
         except BudgetExceeded as exc:
             return _budget_error(auth, exc)
         try:
-            return await self._embed_backends(alias, chain, ab_group, payload, auth, reserva)
+            return await self._embed_backends(
+                alias, chain, ab_group, payload, auth, reserva, entrada_original
+            )
         finally:
             reserva.release()
 
@@ -574,6 +769,7 @@ class Gateway:
         payload: dict[str, Any],
         auth: AuthContext,
         reserva: Reservation,
+        entrada_original: Any = None,
     ) -> Response:
         intentado = False
         fallos: list[Exception] = []
@@ -607,9 +803,12 @@ class Gateway:
                     cuerpo = {"error": {"message": resp.text, "type": "upstream_error"}}
                 return JSONResponse(cuerpo, status_code=resp.status_code)
 
-            data = resp.json()
-            uso = data.get("usage") or {}
-            tokens_in = int(uso.get("prompt_tokens", 0))
+            data = sanitize_usage(resp.json())
+            uso = data.get("usage") if isinstance(data, dict) else None
+            tokens_in = reported_tokens(uso, "prompt_tokens")
+            if tokens_in is None:
+                entrada = entrada_original if entrada_original is not None else payload.get("input")
+                tokens_in = estimate_embedding_tokens(entrada, backend.model, self._estimar)
             coste = self.pricebook.cost_eur(backend.model, tokens_in, 0)
             self.usage.observe(
                 alias,
@@ -653,12 +852,31 @@ def _gateway(request: Request) -> Gateway:
     return request.app.state.gateway
 
 
+def _float_finito(texto: str) -> float:
+    valor = float(texto)
+    if not math.isfinite(valor):
+        raise ValueError(f"número no finito: {texto}")
+    return valor
+
+
+def _rechazar_constante(texto: str) -> Any:
+    raise ValueError(f"constante no válida en JSON: {texto}")
+
+
+async def _leer_json(request: Request) -> Any:
+    """Cuerpo JSON estricto: rechaza NaN/Infinity y números que desbordan a inf
+    (``1e400``). Reenviarlos rompía la serialización hacia el backend (500)."""
+    return json.loads(
+        await request.body(), parse_float=_float_finito, parse_constant=_rechazar_constante
+    )
+
+
 @router.post("/v1/chat/completions")
 async def post_chat_completions(request: Request):
     """Chat completions OpenAI-compatible (SSE si stream=true)."""
     try:
-        payload = await request.json()
-    except json.JSONDecodeError:
+        payload = await _leer_json(request)
+    except ValueError:  # incluye json.JSONDecodeError
         return _error(400, "Cuerpo JSON inválido.", "invalid_request_error", "invalid_json")
     return await _gateway(request).chat(payload, request.state.auth)
 
@@ -667,8 +885,8 @@ async def post_chat_completions(request: Request):
 async def post_embeddings(request: Request):
     """Embeddings OpenAI-compatible."""
     try:
-        payload = await request.json()
-    except json.JSONDecodeError:
+        payload = await _leer_json(request)
+    except ValueError:  # incluye json.JSONDecodeError
         return _error(400, "Cuerpo JSON inválido.", "invalid_request_error", "invalid_json")
     return await _gateway(request).embed(payload, request.state.auth)
 

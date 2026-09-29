@@ -47,7 +47,8 @@ semantic = [
   "qdrant-client>=1.9",
 ]
 # Tokenización real para estimar usage cuando el backend no lo reporta.
-# Import lazy: sin este grupo se usa la heurística ≈4 chars/token.
+# Import lazy: sin este grupo se usa una heurística conservadora (por defecto
+# un token por byte, IG_BUDGET_HEURISTIC_ASCII_CHARS_PER_TOKEN).
 tokens = [
   "tiktoken>=0.7",
 ]

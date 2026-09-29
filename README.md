@@ -99,10 +99,30 @@ Otras decisiones de implementación:
   (persistido + en vuelo); además, antes de llamar al backend el gateway
   reserva el coste estimado de la petición (tokens de entrada reales ×
   `max_tokens` de salida, o `IG_BUDGET_ESTIMATE_MAX_TOKENS` si no se indica,
-  al precio del backend más caro de la cadena) bajo el candado de la clave.
+  más `IG_BUDGET_ESTIMATE_AUDIO_TOKENS` si se pide salida de audio, por cada
+  una de las `n` elecciones, al precio del backend más caro de la cadena)
+  bajo el candado de la clave. **Si el cliente no fija `max_tokens` ni
+  `max_completion_tokens`, el gateway inyecta ese valor por defecto** (más la
+  cota de audio si pide audio) en la petición reenviada, de modo que la reserva
+  es un límite que el backend aplica de verdad. Se inyecta como `max_tokens`
+  (compatible con vLLM/Ollama) salvo que `IG_BUDGET_INJECTED_LIMIT_PARAM` o el
+  campo `injected_limit_param` del backend en `models.yaml` digan
+  `max_completion_tokens`, que es lo que exigen los modelos de razonamiento de
+  OpenAI (rechazan `max_tokens`).
   Si la estimación no cabe responde `429 budget_insufficient` sin gastar; al
   terminar (también en streaming y si el cliente aborta) la reserva se
-  liquida con el uso real. Un acierto de caché no cuesta y no necesita saldo.
+  liquida con el uso real que reporte el backend, que es autoritativo (solo
+  puede superar la reserva si el backend ignora el límite de salida). Si el
+  backend no reporta `completion_tokens`, la salida se liquida exactamente a
+  la reservada: no puede generar más (el límite se aplica) y así se cubre el
+  razonamiento oculto, que no es visible en la respuesta. Sin
+  `prompt_tokens`, la entrada se estima con tiktoken (extra `tokens`); si no está instalado o no conoce el modelo, una
+  heurística que sobreestima a propósito (por defecto un token por byte,
+  `IG_BUDGET_HEURISTIC_ASCII_CHARS_PER_TOKEN=1.0`): instala `tokens` o sube
+  esa razón (p. ej. 4) para estimaciones más ajustadas. Las imágenes se miden
+  por teselas si llegan como data: URI legible; si no (URL, `file_id`) cuentan
+  `IG_BUDGET_ESTIMATE_IMAGE_TOKENS`, por defecto el máximo de la regla de
+  teselas (1445). Un acierto de caché no cuesta y no necesita saldo.
 - **Privacidad por defecto**: los logs JSON nunca incluyen contenido de
   prompts (flag `IG_LOG_PROMPTS` solo para depuración local).
 
@@ -213,6 +233,8 @@ aliases:
         model: llama-3.3-70b-versatile   # modelo real que se envía al backend
         timeout: 30                      # segundos
         max_context: 32768
+        # injected_limit_param: max_completion_tokens  # opcional: p. ej. modelos
+        #   de razonamiento de OpenAI; por defecto IG_BUDGET_INJECTED_LIMIT_PARAM
       - name: ollama-qwen8b              # fallback local
         base_url: http://ollama:11434/v1
         api_key_env: null

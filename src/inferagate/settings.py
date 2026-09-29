@@ -6,7 +6,17 @@ Los ficheros declarativos (models.yaml / prices.yaml) se referencian por ruta.
 
 from __future__ import annotations
 
+from typing import Literal
+
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from inferagate.api.image_size import MAX_TOKENS_IMAGEN_HIGH
+
+# Límites de validación de las cotas de estimación de presupuesto.
+MAX_TOKENS_COTA = 1_000_000_000  # como MAX_TOKENS_REPORTADOS: nada real se acerca
+RAZON_ASCII_MIN = 0.1
+RAZON_ASCII_MAX = 100.0
 
 
 class Settings(BaseSettings):
@@ -65,11 +75,53 @@ class Settings(BaseSettings):
     injection_block_threshold: float = 0.7  # score >= umbral dispara la acción
 
     # --- Presupuestos ---
+    # Las cotas de estimación (tokens) deben estar en [1, 1e9] y la razón ASCII
+    # ser finita en [0.1, 100]: un 0, un negativo o una razón infinita
+    # reservaría 0 (o menos) y la petición saltaría el presupuesto; un valor
+    # enorme desbordaría el cálculo de coste (float). Se valida al arrancar.
     budget_warning_ratio: float = 0.8  # corte suave: cabecera de aviso
     default_monthly_budget_eur: float = 10.0
     # Tokens de salida supuestos al estimar el coste de una petición que no
     # fija max_tokens; la reserva usa esa estimación hasta conocer el uso real.
-    budget_estimate_max_tokens: int = 1024
+    budget_estimate_max_tokens: int = Field(default=1024, ge=1, le=MAX_TOKENS_COTA)
+    # Parámetro con que se inyecta ese límite en la petición reenviada cuando el
+    # cliente no fija `max_tokens` ni `max_completion_tokens`. "max_tokens" es
+    # el compatible con vLLM/Ollama y la mayoría de backends OpenAI-compatibles;
+    # los modelos de razonamiento de OpenAI lo rechazan y exigen
+    # "max_completion_tokens". Cada backend puede sobrescribirlo en models.yaml
+    # (`injected_limit_param`).
+    budget_injected_limit_param: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
+    # Cota inferior de tokens de entrada por fichero (`file`) cuando el backend
+    # no reporta usage: lo que cuenta un `file_id` (tamaño desconocido) y el
+    # mínimo de un `file_data` en línea (sus bytes no acotan el texto extraído
+    # de un PDF comprimido). Heurística de cota superior: súbela si hace falta.
+    budget_estimate_file_ref_tokens: int = Field(default=8000, ge=1, le=MAX_TOKENS_COTA)
+    # Cota inferior de tokens por audio en base64 de entrada (`input_audio` o
+    # historial) sin usage del backend: sus bytes no acotan la duración
+    # (bitrate desconocido). También es la reserva de salida de audio por
+    # elección cuando se pide audio. Heurística: súbela si hay audios largos.
+    budget_estimate_audio_tokens: int = Field(default=8000, ge=1, le=MAX_TOKENS_COTA)
+    # Tokens por imagen (detail high/auto) sin usage del backend cuando no se
+    # pueden leer sus dimensiones (URL, file_id, formato desconocido). Por
+    # defecto, el máximo demostrado de la regla de teselas (8 teselas = 1445):
+    # ninguna proporción cuesta más. Súbelo si tu proveedor factura distinto.
+    budget_estimate_image_tokens: int = Field(
+        default=MAX_TOKENS_IMAGEN_HIGH, ge=1, le=MAX_TOKENS_COTA
+    )
+    # Caracteres ASCII por token de la heurística que estima tokens sin usage
+    # del backend. Solo se usa si tiktoken no está instalado o no conoce el
+    # modelo; sobreestima a propósito: 1.0 = un token por byte (cota segura
+    # de un BPE a nivel de byte). Instalar el extra `tokens` (tiktoken) da
+    # estimaciones ajustadas; subir la razón (p. ej. 4) también, a costa de
+    # infraestimar texto de alta entropía.
+    # Rango [0.1, 100], finito: menos de 0.1 caracteres por token no tiene
+    # sentido (1.0 = un token por byte ya es la cota conservadora) y una razón
+    # diminuta desborda la división; ningún tokenizador promedia más de 100
+    # caracteres ASCII por token, y una razón enorme (o inf) anularía la
+    # estimación.
+    budget_heuristic_ascii_chars_per_token: float = Field(
+        default=1.0, ge=RAZON_ASCII_MIN, le=RAZON_ASCII_MAX, allow_inf_nan=False
+    )
 
     # --- Telemetría / privacidad ---
     log_prompts: bool = False  # privacy by default: nunca contenido salvo debug explícito

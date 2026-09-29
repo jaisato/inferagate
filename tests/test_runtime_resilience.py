@@ -107,7 +107,7 @@ def test_encoders_cache_populates_once_under_threads(monkeypatch):
     llamadas = {"n": 0}
 
     class _Encoder:
-        def encode(self, texto: str) -> list[str]:
+        def encode(self, texto: str, **_: object) -> list[str]:
             return texto.split()
 
     def _encoding_for_model(modelo: str) -> _Encoder:

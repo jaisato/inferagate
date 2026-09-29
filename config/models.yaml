@@ -7,6 +7,9 @@
 # con la clave del proveedor (nunca la clave en claro).
 #
 # `ab` (opcional): A/B ponderado entre los dos primeros backends del alias.
+# `injected_limit_param` (opcional, por backend): "max_tokens" o
+# "max_completion_tokens" para el límite de salida que inyecta el gateway si
+# el cliente no fija ninguno; por defecto IG_BUDGET_INJECTED_LIMIT_PARAM.
 # ============================================================================
 aliases:
   fast:
