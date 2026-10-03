@@ -1,7 +1,6 @@
 # InferaGate — LLM Gateway OpenAI-compatible y plataforma LLMOps
 
 [![CI](https://github.com/jaisato/inferagate/actions/workflows/ci.yml/badge.svg)](https://github.com/jaisato/inferagate/actions/workflows/ci.yml)
-[![Canary](https://github.com/jaisato/inferagate/actions/workflows/canary.yml/badge.svg)](https://github.com/jaisato/inferagate/actions/workflows/canary.yml)
 [![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-green.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](pyproject.toml)
 
@@ -26,8 +25,9 @@ necesita delante de sus modelos:
 - **Observabilidad completa**: métricas Prometheus (p95, TTFT, tokens, coste €,
   hit-rate, estado de breakers) + dashboard Grafana versionado + logs JSON sin
   contenido de prompts (privacy by default).
-- **Evals canarias** (workflow manual, programables por cron) que detectan
-  regresiones al cambiar un backend antes de que las vea producción.
+- **Evals canarias** bajo demanda (`make canary` o el workflow `canary.yml`)
+  que detectan regresiones al cambiar un backend antes de que las vea
+  producción.
 
 Es el proyecto que **une el portfolio**: NormaRAG, AdapterForge, AgentMesh y
 DocuStruct consumen sus LLMs a través de esta pasarela.
@@ -45,7 +45,7 @@ flowchart LR
   ROUTER --> B2[Groq API]
   ROUTER --> B3[Mistral / OpenRouter]
   GW -.-> PROM[Prometheus] --> GRAF[Grafana<br/>p95 · tokens · € · hit-rate]
-  CRON[Evals canarias cron 6h] -.regresiones.-> GW
+  CANARY[Evals canarias<br/>make canary · canary.yml manual] -.regresiones.-> GW
 ```
 
 ## Arquitectura y decisiones
@@ -325,15 +325,17 @@ python -m inferagate.evals.canary_runner \
 ```
 
 El runner genera un **informe markdown** y devuelve exit code ≠ 0 si la tasa de
-aciertos cae del umbral. El workflow [`canary.yml`](.github/workflows/canary.yml)
-lo ejecuta contra el gateway desplegado **bajo demanda** (`workflow_dispatch`);
-si falla, abre un issue automático con el informe
-(peter-evans/create-issue-from-file). El `schedule` (cron 6 h) está desactivado
-hasta que el repositorio tenga los secrets `INFERAGATE_URL` /
-`INFERAGATE_API_KEY` y un gateway público detrás de un proxy: el badge del
-workflow seguirá en rojo por el último run programado hasta el próximo
-lanzamiento manual. Así, degradar un alias (p. ej. cambiar el backend de
-`quality`) se detecta antes que en producción.
+aciertos cae del umbral. Se lanza **a mano**: `make canary` contra el gateway
+local, o el workflow [`canary.yml`](.github/workflows/canary.yml)
+(`workflow_dispatch`, input `alias`) contra el gateway desplegado, que publica
+el informe como artefacto y, si falla, abre un issue automático con él
+(peter-evans/create-issue-from-file). Así, degradar un alias (p. ej. cambiar el
+backend de `quality`) se detecta antes que en producción.
+
+No hay ejecución programada: el workflow necesita los secrets `INFERAGATE_URL`
+e `INFERAGATE_API_KEY` y un gateway accesible desde GitHub (detrás de un proxy,
+porque escucha en `127.0.0.1`). Cuando existan ambos, basta con descomentar el
+bloque `schedule` (cron cada 6 h) en `canary.yml`.
 
 ## Observabilidad (Prometheus/Grafana)
 
