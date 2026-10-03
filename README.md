@@ -367,23 +367,32 @@ la priorizan.
 git clone https://github.com/jaisato/inferagate ~/inferagate
 cd ~/inferagate && cp .env.example .env
 vim .env    # POSTGRES_PASSWORD, REDIS_PASSWORD, GRAFANA_ADMIN_PASSWORD: openssl rand -hex 32
-docker compose up -d
+docker compose pull gateway && docker compose up -d   # imagen de GHCR (make up la construiría)
 docker compose exec gateway python scripts/create_key.py --name normarag --budget 20
 ```
 
 Después, cada release (`git tag v0.2.0 && git push --tags`) publica la imagen
-en GHCR y el workflow `deploy-vps.yml` hace `compose pull && up -d` + smoke
-test de `/health` por SSH.
+en GHCR y el workflow [`deploy-vps.yml`](.github/workflows/deploy-vps.yml)
+(sobre el reutilizable `deploy-vps` de
+[`jaisato/.github`](https://github.com/jaisato/.github)) entra por SSH en
+`~/inferagate`, hace `docker compose pull gateway && up -d`, consulta
+`http://localhost:8000/health` **desde el VPS** con reintentos y, si no
+responde, vuelve a la imagen anterior y falla. La etiqueta se exporta al
+compose como `IMAGE_TAG` (`image: ghcr.io/jaisato/inferagate:${IMAGE_TAG:-latest}`):
+tras un release se despliega `latest`; a mano (`workflow_dispatch`, input
+`tag`) se puede desplegar o recuperar una versión concreta (`0.2.0`). El job usa
+el environment `production` de GitHub, donde se pueden exigir revisores.
 
-**Secrets de GitHub Actions necesarios:**
+**Secrets de GitHub Actions necesarios** (del repositorio):
 
 | Secret | Usado por | Descripción |
 |---|---|---|
-| `INFERAGATE_URL` | canary, deploy-vps | URL pública del gateway (https://…) |
+| `INFERAGATE_URL` | canary | URL pública del gateway (https://…) |
 | `INFERAGATE_API_KEY` | canary, load-test | API key dedicada a CI (presupuesto pequeño) |
-| `VPS_HOST` | deploy-vps | IP/host del VPS |
-| `VPS_USER` | deploy-vps | Usuario SSH de despliegue |
-| `VPS_SSH_KEY` | deploy-vps | Clave privada SSH (solo despliegue) |
+| `DEPLOY_HOST` | deploy-vps | IP/host del VPS |
+| `DEPLOY_USER` | deploy-vps | Usuario SSH de despliegue |
+| `DEPLOY_SSH_KEY` | deploy-vps | Clave privada SSH OpenSSH sin passphrase (solo despliegue) |
+| `DEPLOY_HOST_KEY` | deploy-vps | Huella del VPS: salida de `ssh-keyscan -t ed25519 <host>` (sin ella el job falla; no hay `ssh-keyscan` de respaldo) |
 
 **Red y secretos del stack.** `compose.yaml` no arranca si falta
 `POSTGRES_PASSWORD`, `REDIS_PASSWORD` o `GRAFANA_ADMIN_PASSWORD` (no hay
@@ -413,13 +422,25 @@ servicio (`ALTER USER inferagate PASSWORD '…'`,
 
 ## CI/CD
 
+La CI y el despliegue usan los workflows reutilizables de
+[`jaisato/.github`](https://github.com/jaisato/.github) (`python-ci` y
+`deploy-vps`); aquí solo se pasan las entradas que distinguen a este repo.
+
 | Workflow | Disparador | Qué hace |
 |---|---|---|
-| [`ci.yml`](.github/workflows/ci.yml) | push a `master`/PR | ruff + mypy + pytest (backends mockeados con respx) |
-| [`canary.yml`](.github/workflows/canary.yml) | manual (cron 6 h desactivado hasta tener secrets) | Evals canarias contra el VPS; issue automático si hay regresión |
-| [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | Reutiliza `ci.yml` y, si pasa, build multi-stage → GHCR `ghcr.io/jaisato/inferagate` |
-| [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras docker / manual | SSH al VPS: `compose pull && up -d` + smoke `/health` |
+| [`ci.yml`](.github/workflows/ci.yml) | push a `master`/PR | `python-ci`: ruff + mypy + pytest en 3.12 (backends mockeados con respx, cobertura ≥ 90 %) + pip-audit informativo + build de validación de la imagen. Job propio: actionlint y `docker compose config` |
+| [`canary.yml`](.github/workflows/canary.yml) | manual (input `alias`) | Evals canarias contra el gateway desplegado; issue automático si hay regresión. Programable descomentando `schedule` |
+| [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | Reutiliza `ci.yml` y, si pasa, build multi-stage → GHCR `ghcr.io/jaisato/inferagate` (`X.Y.Z`, `X.Y`, `latest`) |
+| [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras docker / manual (input `tag`) | `deploy-vps`: SSH al VPS, `compose pull gateway && up -d`, `/health` con reintentos y rollback a la imagen anterior |
 | [`load-test.yml`](.github/workflows/load-test.yml) | manual | k6 dockerizado contra staging (`load/k6_chat.js`) con resumen como artefacto |
+
+Las acciones de terceros van ancladas al SHA del commit (con la versión en un
+comentario) y [`dependabot.yml`](.github/dependabot.yml) las actualiza cada
+semana. Para validar los workflows en local:
+
+```bash
+uvx --from actionlint-py actionlint .github/workflows/*.yml
+```
 
 ## Puntos de extensión
 

@@ -1,5 +1,12 @@
-# Despliegue al VPS por SSH tras publicar imagen (o bajo demanda) + smoke test.
-# Secrets: VPS_HOST, VPS_USER, VPS_SSH_KEY, INFERAGATE_URL
+# Despliegue al VPS tras publicar imagen (docker.yml) o bajo demanda. La
+# conexión SSH, el `docker compose pull && up -d`, la comprobación de /health
+# con reintentos y la vuelta a la imagen anterior si no responde los hace el
+# workflow reutilizable de jaisato/.github (ver su README); aquí solo se fijan
+# la imagen, la ruta del compose en el VPS y los secretos.
+#
+# Secrets: DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY, DEPLOY_HOST_KEY
+# (huella del servidor: `ssh-keyscan -t ed25519 <host>`). La etiqueta llega al
+# compose del VPS como IMAGE_TAG (image: ghcr.io/jaisato/inferagate:${IMAGE_TAG:-latest}).
 name: deploy-vps
 
 on:
@@ -7,31 +14,35 @@ on:
     workflows: [docker]
     types: [completed]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Etiqueta de la imagen a desplegar (p. ej. 0.2.0)"
+        default: latest
+        required: false
+
+permissions: {}
 
 jobs:
   deploy:
-    runs-on: ubuntu-latest
+    # Tras docker.yml solo si publicó la imagen; a mano, siempre.
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
-    steps:
-      - name: Pull + up en el VPS
-        uses: appleboy/ssh-action@v1
-        with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USER }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          script: |
-            cd ~/inferagate
-            docker compose pull gateway
-            docker compose up -d
-            docker system prune -f
-
-      - name: Smoke test /health
-        run: |
-          sleep 10
-          for i in 1 2 3 4 5; do
-            if curl -fsS "${{ secrets.INFERAGATE_URL }}/health" | grep -q '"ok"'; then
-              echo "Gateway sano"; exit 0
-            fi
-            echo "Intento $i fallido, reintentando..."; sleep 10
-          done
-          echo "El gateway no responde tras el despliegue"; exit 1
+    permissions: {}
+    uses: jaisato/.github/.github/workflows/deploy-vps.yml@main
+    with:
+      image: ghcr.io/jaisato/inferagate
+      # docker.yml publica `latest` en cada release, así que tras un tag se
+      # despliega latest; a mano se puede fijar una versión concreta.
+      tag: ${{ github.event.inputs.tag || 'latest' }}
+      compose-path: ~/inferagate
+      # Solo se actualiza la imagen del gateway (como antes: `compose pull gateway`);
+      # redis, postgres, prometheus y grafana conservan la suya.
+      services: gateway
+      # El gateway escucha en 127.0.0.1 (IG_BIND_ADDRESS); la comprobación se
+      # hace con curl desde el propio VPS, no hace falta URL pública.
+      health-url: http://localhost:8000/health
+      environment: production
+    secrets:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+      DEPLOY_HOST_KEY: ${{ secrets.DEPLOY_HOST_KEY }}

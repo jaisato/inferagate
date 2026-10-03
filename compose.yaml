@@ -18,9 +18,11 @@ name: inferagate
 
 services:
   gateway:
+    # En local `make up` construye la imagen (--build); en el VPS deploy-vps.yml
+    # hace `compose pull gateway` de la que publica docker.yml y exporta la
+    # etiqueta como IMAGE_TAG. INFERAGATE_IMAGE permite usar otro registro.
     build: .
-    # La imagen que publica docker.yml; INFERAGATE_IMAGE permite usar otro registro.
-    image: ${INFERAGATE_IMAGE:-ghcr.io/jaisato/inferagate}:latest
+    image: ${INFERAGATE_IMAGE:-ghcr.io/jaisato/inferagate}:${IMAGE_TAG:-latest}
     ports:
       - "${IG_BIND_ADDRESS:-127.0.0.1}:8000:8000"
     environment:
