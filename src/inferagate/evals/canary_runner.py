@@ -64,9 +64,12 @@ def load_golden(golden_dir: Path) -> list[dict]:
 
 def _extraer_texto(respuesta: dict) -> str:
     try:
-        return respuesta["choices"][0]["message"]["content"] or ""
-    except (KeyError, IndexError, TypeError):
-        return ""
+        content = respuesta["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ValueError("Respuesta de chat sin contenido válido") from exc
+    if content is not None and not isinstance(content, str):
+        raise ValueError("El contenido de chat debe ser texto o null")
+    return content or ""
 
 
 def _limpiar_fences(texto: str) -> str:
@@ -138,6 +141,12 @@ def run_canary(
         latencia = (time.perf_counter() - t0) * 1000.0
         return CanaryResult(
             canary_id=canario["id"], ok=False, latency_ms=latencia, error=str(exc)
+        )
+    except ValueError:
+        latencia = (time.perf_counter() - t0) * 1000.0
+        return CanaryResult(
+            canary_id=canario["id"], ok=False, latency_ms=latencia,
+            error="Respuesta del gateway inválida: se esperaba JSON de chat con contenido textual",
         )
 
     criterios = evaluate_criteria(canario.get("criteria", []), texto, latencia)
