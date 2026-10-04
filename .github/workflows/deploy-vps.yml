@@ -30,12 +30,16 @@ jobs:
     uses: jaisato/.github/.github/workflows/deploy-vps.yml@main
     with:
       image: ghcr.io/jaisato/inferagate
-      # docker.yml publica `latest` en cada release, así que tras un tag se
-      # despliega latest; a mano se puede fijar una versión concreta.
-      tag: ${{ github.event.inputs.tag || 'latest' }}
+      # Tras un release se despliega la etiqueta exacta del tag (docker.yml la
+      # publica también como `vX.Y.Z`); relanzar un despliegue antiguo vuelve a
+      # esa versión y no al `latest` del momento. A mano, la que se indique.
+      tag: ${{ github.event.inputs.tag || github.event.workflow_run.head_branch || 'latest' }}
       compose-path: ~/inferagate
-      # Solo se actualiza la imagen del gateway (como antes: `compose pull gateway`);
-      # redis, postgres, prometheus y grafana conservan la suya.
+      # Solo se descarga y recrea el gateway. Antes se hacía `pull gateway` y
+      # después `up -d` de todo el stack; ahora redis, postgres, prometheus y
+      # grafana no se tocan en cada despliegue (y el rollback solo afecta al
+      # gateway). Un cambio en su configuración se aplica a mano en el VPS con
+      # `docker compose up -d`.
       services: gateway
       # El gateway escucha en 127.0.0.1 (IG_BIND_ADDRESS); la comprobación se
       # hace con curl desde el propio VPS, no hace falta URL pública.
