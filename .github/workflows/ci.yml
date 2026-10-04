@@ -1,5 +1,8 @@
-# CI: lint (ruff) + typecheck (mypy) + tests (pytest) en cada push a master y
-# en cada PR. docker.yml la reutiliza (workflow_call) antes de publicar imagen.
+# CI en cada push a master y en cada PR. La parte Python (ruff, mypy, pytest
+# con cobertura mínima, pip-audit y build de validación de la imagen) la ejecuta
+# el workflow reutilizable de jaisato/.github; aquí solo quedan las
+# comprobaciones propias del repositorio (workflows y ficheros compose).
+# docker.yml la reutiliza (workflow_call) antes de publicar la imagen.
 name: ci
 
 on:
@@ -8,25 +11,50 @@ on:
   pull_request:
   workflow_call:
 
+permissions:
+  contents: read
+
 jobs:
-  lint-test:
+  python:
+    name: Python
+    uses: jaisato/.github/.github/workflows/python-ci.yml@main
+    with:
+      # Runtime de referencia (Dockerfile); pyproject admite >=3.10.
+      python-versions: '["3.12"]'
+      ruff-paths: src tests scripts benchmarks
+      # El código no está formateado con `ruff format` (36 ficheros cambiarían):
+      # activar la comprobación es una PR aparte que reformatee todo.
+      ruff-format: false
+      run-mypy: true
+      mypy-paths: src
+      # La cobertura real ronda el 96 %; el umbral evita que baje sin que se note.
+      coverage-min: 90
+      coverage-source: inferagate
+      extra-test-args: -v
+      # Informativo (pip-audit-strict=false): audita el entorno que instala
+      # `pip install -e ".[dev]"` (no hay lockfile). Una CVE sin parche aguas
+      # arriba queda visible en el job sin bloquear el resto del CI.
+      run-pip-audit: true
+      docker-build: true
+
+  repo-checks:
+    name: Workflows y compose
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.12"
-          cache: pip
+          persist-credentials: false
 
-      - name: Instalar dependencias
-        run: pip install -e ".[dev]"
+      - name: Workflows (actionlint)
+        run: pipx run --spec 'actionlint-py==1.7.12.25' actionlint -no-color .github/workflows/*.yml
 
-      - name: Lint (ruff)
-        run: ruff check src tests scripts benchmarks
-
-      - name: Typecheck (mypy)
-        run: mypy src
-
-      - name: Tests (pytest)
-        run: pytest -v
+      # compose.yaml no arranca sin estas tres variables (${VAR:?}); aquí solo
+      # se valida la sintaxis y la interpolación, con todos los perfiles.
+      - name: Validar compose con variables de ejemplo
+        env:
+          POSTGRES_PASSWORD: ci-postgres-password
+          REDIS_PASSWORD: ci-redis-password
+          GRAFANA_ADMIN_PASSWORD: ci-grafana-password
+        run: |
+          docker compose config -q
+          docker compose --profile semantic --profile gpu config -q

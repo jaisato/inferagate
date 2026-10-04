@@ -17,13 +17,21 @@ on:
         default: "cheap"
         required: false
 
+permissions:
+  contents: read
+
 jobs:
   canary:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
           cache: pip
@@ -31,26 +39,31 @@ jobs:
       - name: Instalar gateway (solo runner de evals)
         run: pip install -e .
 
+      # Secrets e inputs llegan por `env`, no interpolados dentro de `run:`.
       - name: Ejecutar evals canarias
         id: canary
         continue-on-error: true
+        env:
+          INFERAGATE_URL: ${{ secrets.INFERAGATE_URL }}
+          INFERAGATE_API_KEY: ${{ secrets.INFERAGATE_API_KEY }}
+          ALIAS: ${{ github.event.inputs.alias || 'cheap' }}
         run: |
           python -m inferagate.evals.canary_runner \
-            --base-url "${{ secrets.INFERAGATE_URL }}" \
-            --api-key "${{ secrets.INFERAGATE_API_KEY }}" \
-            --alias "${{ github.event.inputs.alias || 'cheap' }}" \
+            --base-url "$INFERAGATE_URL" \
+            --api-key "$INFERAGATE_API_KEY" \
+            --alias "$ALIAS" \
             --report canary_report.md \
             --threshold 0.8
 
       - name: Publicar informe como artefacto
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: canary-report
           path: canary_report.md
 
       - name: Crear issue si hay regresión
         if: steps.canary.outcome == 'failure'
-        uses: peter-evans/create-issue-from-file@v5
+        uses: peter-evans/create-issue-from-file@fca9117c27cdc29c6c4db3b86c48e4115a786710 # v6.0.0
         with:
           title: "Canary FALLIDO: regresión detectada en el gateway"
           content-filepath: canary_report.md

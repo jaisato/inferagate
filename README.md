@@ -1,7 +1,6 @@
 # InferaGate — LLM Gateway OpenAI-compatible y plataforma LLMOps
 
 [![CI](https://github.com/jaisato/inferagate/actions/workflows/ci.yml/badge.svg)](https://github.com/jaisato/inferagate/actions/workflows/ci.yml)
-[![Canary](https://github.com/jaisato/inferagate/actions/workflows/canary.yml/badge.svg)](https://github.com/jaisato/inferagate/actions/workflows/canary.yml)
 [![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-green.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](pyproject.toml)
 
@@ -26,8 +25,9 @@ necesita delante de sus modelos:
 - **Observabilidad completa**: métricas Prometheus (p95, TTFT, tokens, coste €,
   hit-rate, estado de breakers) + dashboard Grafana versionado + logs JSON sin
   contenido de prompts (privacy by default).
-- **Evals canarias** (workflow manual, programables por cron) que detectan
-  regresiones al cambiar un backend antes de que las vea producción.
+- **Evals canarias** bajo demanda (`make canary` o el workflow `canary.yml`)
+  que detectan regresiones al cambiar un backend antes de que las vea
+  producción.
 
 Es el proyecto que **une el portfolio**: NormaRAG, AdapterForge, AgentMesh y
 DocuStruct consumen sus LLMs a través de esta pasarela.
@@ -45,7 +45,7 @@ flowchart LR
   ROUTER --> B2[Groq API]
   ROUTER --> B3[Mistral / OpenRouter]
   GW -.-> PROM[Prometheus] --> GRAF[Grafana<br/>p95 · tokens · € · hit-rate]
-  CRON[Evals canarias cron 6h] -.regresiones.-> GW
+  CANARY[Evals canarias<br/>make canary · canary.yml manual] -.regresiones.-> GW
 ```
 
 ## Arquitectura y decisiones
@@ -325,15 +325,17 @@ python -m inferagate.evals.canary_runner \
 ```
 
 El runner genera un **informe markdown** y devuelve exit code ≠ 0 si la tasa de
-aciertos cae del umbral. El workflow [`canary.yml`](.github/workflows/canary.yml)
-lo ejecuta contra el gateway desplegado **bajo demanda** (`workflow_dispatch`);
-si falla, abre un issue automático con el informe
-(peter-evans/create-issue-from-file). El `schedule` (cron 6 h) está desactivado
-hasta que el repositorio tenga los secrets `INFERAGATE_URL` /
-`INFERAGATE_API_KEY` y un gateway público detrás de un proxy: el badge del
-workflow seguirá en rojo por el último run programado hasta el próximo
-lanzamiento manual. Así, degradar un alias (p. ej. cambiar el backend de
-`quality`) se detecta antes que en producción.
+aciertos cae del umbral. Se lanza **a mano**: `make canary` contra el gateway
+local, o el workflow [`canary.yml`](.github/workflows/canary.yml)
+(`workflow_dispatch`, input `alias`) contra el gateway desplegado, que publica
+el informe como artefacto y, si falla, abre un issue automático con él
+(peter-evans/create-issue-from-file). Así, degradar un alias (p. ej. cambiar el
+backend de `quality`) se detecta antes que en producción.
+
+No hay ejecución programada: el workflow necesita los secrets `INFERAGATE_URL`
+e `INFERAGATE_API_KEY` y un gateway accesible desde GitHub (detrás de un proxy,
+porque escucha en `127.0.0.1`). Cuando existan ambos, basta con descomentar el
+bloque `schedule` (cron cada 6 h) en `canary.yml`.
 
 ## Observabilidad (Prometheus/Grafana)
 
@@ -365,23 +367,36 @@ la priorizan.
 git clone https://github.com/jaisato/inferagate ~/inferagate
 cd ~/inferagate && cp .env.example .env
 vim .env    # POSTGRES_PASSWORD, REDIS_PASSWORD, GRAFANA_ADMIN_PASSWORD: openssl rand -hex 32
-docker compose up -d
+docker compose pull gateway && docker compose up -d   # imagen de GHCR (make up la construiría)
 docker compose exec gateway python scripts/create_key.py --name normarag --budget 20
 ```
 
 Después, cada release (`git tag v0.2.0 && git push --tags`) publica la imagen
-en GHCR y el workflow `deploy-vps.yml` hace `compose pull && up -d` + smoke
-test de `/health` por SSH.
+en GHCR y el workflow [`deploy-vps.yml`](.github/workflows/deploy-vps.yml)
+(sobre el reutilizable `deploy-vps` de
+[`jaisato/.github`](https://github.com/jaisato/.github)) entra por SSH en
+`~/inferagate`, hace `docker compose pull gateway && up -d gateway` (solo se
+recrea el gateway; redis, postgres, prometheus y grafana no se tocan), consulta
+`http://localhost:8000/health` **desde el VPS** con reintentos y, si no
+responde, vuelve a la imagen anterior y falla. La etiqueta se exporta al
+compose como `IMAGE_TAG` (`image: ghcr.io/jaisato/inferagate:${IMAGE_TAG:-latest}`):
+tras un release se despliega la etiqueta exacta del tag (`v0.2.0`, que
+`docker.yml` publica junto a `0.2.0`, `0.2` y `latest`), así que relanzar un
+despliegue antiguo vuelve a esa versión; a mano (`workflow_dispatch`, input
+`tag`) se puede desplegar o recuperar cualquier versión publicada. Antes de usar
+el input `tag`, el `compose.yaml` del VPS debe ser ya el del repositorio (el que
+lee `IMAGE_TAG`). El job usa el environment `production` de GitHub.
 
-**Secrets de GitHub Actions necesarios:**
+**Secrets de GitHub Actions necesarios** (del repositorio):
 
 | Secret | Usado por | Descripción |
 |---|---|---|
-| `INFERAGATE_URL` | canary, deploy-vps | URL pública del gateway (https://…) |
+| `INFERAGATE_URL` | canary | URL pública del gateway (https://…) |
 | `INFERAGATE_API_KEY` | canary, load-test | API key dedicada a CI (presupuesto pequeño) |
-| `VPS_HOST` | deploy-vps | IP/host del VPS |
-| `VPS_USER` | deploy-vps | Usuario SSH de despliegue |
-| `VPS_SSH_KEY` | deploy-vps | Clave privada SSH (solo despliegue) |
+| `DEPLOY_HOST` | deploy-vps | IP/host del VPS |
+| `DEPLOY_USER` | deploy-vps | Usuario SSH de despliegue |
+| `DEPLOY_SSH_KEY` | deploy-vps | Clave privada SSH OpenSSH sin passphrase (solo despliegue) |
+| `DEPLOY_HOST_KEY` | deploy-vps | Huella del VPS: salida de `ssh-keyscan -t ed25519 <host>` (sin ella el job falla; no hay `ssh-keyscan` de respaldo) |
 
 **Red y secretos del stack.** `compose.yaml` no arranca si falta
 `POSTGRES_PASSWORD`, `REDIS_PASSWORD` o `GRAFANA_ADMIN_PASSWORD` (no hay
@@ -411,13 +426,25 @@ servicio (`ALTER USER inferagate PASSWORD '…'`,
 
 ## CI/CD
 
+La CI y el despliegue usan los workflows reutilizables de
+[`jaisato/.github`](https://github.com/jaisato/.github) (`python-ci` y
+`deploy-vps`); aquí solo se pasan las entradas que distinguen a este repo.
+
 | Workflow | Disparador | Qué hace |
 |---|---|---|
-| [`ci.yml`](.github/workflows/ci.yml) | push a `master`/PR | ruff + mypy + pytest (backends mockeados con respx) |
-| [`canary.yml`](.github/workflows/canary.yml) | manual (cron 6 h desactivado hasta tener secrets) | Evals canarias contra el VPS; issue automático si hay regresión |
-| [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | Reutiliza `ci.yml` y, si pasa, build multi-stage → GHCR `ghcr.io/jaisato/inferagate` |
-| [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras docker / manual | SSH al VPS: `compose pull && up -d` + smoke `/health` |
+| [`ci.yml`](.github/workflows/ci.yml) | push a `master`/PR | `python-ci`: ruff + mypy + pytest en 3.12 (backends mockeados con respx, cobertura ≥ 90 %) + pip-audit informativo + build de validación de la imagen. Job propio: actionlint y `docker compose config` |
+| [`canary.yml`](.github/workflows/canary.yml) | manual (input `alias`) | Evals canarias contra el gateway desplegado; issue automático si hay regresión. Programable descomentando `schedule` |
+| [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | Reutiliza `ci.yml` y, si pasa, build multi-stage → GHCR `ghcr.io/jaisato/inferagate` (`vX.Y.Z`, `X.Y.Z`, `X.Y`, `latest`) |
+| [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras docker / manual (input `tag`) | `deploy-vps`: SSH al VPS, `compose pull gateway && up -d gateway` con la etiqueta del release, `/health` con reintentos y rollback a la imagen anterior |
 | [`load-test.yml`](.github/workflows/load-test.yml) | manual | k6 dockerizado contra staging (`load/k6_chat.js`) con resumen como artefacto |
+
+Las acciones de terceros van ancladas al SHA del commit (con la versión en un
+comentario) y [`dependabot.yml`](.github/dependabot.yml) las actualiza cada
+semana. Para validar los workflows en local:
+
+```bash
+uvx --from actionlint-py actionlint .github/workflows/*.yml
+```
 
 ## Puntos de extensión
 
