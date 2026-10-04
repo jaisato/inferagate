@@ -9,8 +9,9 @@ Lee los prompts dorados de ``evals/golden/*.yaml``, los lanza contra
 - ``max_latency_ms``: la petición tardó menos del límite.
 
 Genera un informe markdown y devuelve exit code 1 si la tasa de aciertos
-queda por debajo del umbral — pensado para cron (canary.yml cada 6 h) y
-para detectar regresiones al cambiar un backend de un alias.
+queda por debajo del umbral — pensado para lanzarse bajo demanda (``make
+canary``, workflow ``canary.yml``) o programado por cron, y detectar
+regresiones al cambiar un backend de un alias.
 
 Uso:
     python -m inferagate.evals.canary_runner \
