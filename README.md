@@ -375,13 +375,17 @@ Después, cada release (`git tag v0.2.0 && git push --tags`) publica la imagen
 en GHCR y el workflow [`deploy-vps.yml`](.github/workflows/deploy-vps.yml)
 (sobre el reutilizable `deploy-vps` de
 [`jaisato/.github`](https://github.com/jaisato/.github)) entra por SSH en
-`~/inferagate`, hace `docker compose pull gateway && up -d`, consulta
+`~/inferagate`, hace `docker compose pull gateway && up -d gateway` (solo se
+recrea el gateway; redis, postgres, prometheus y grafana no se tocan), consulta
 `http://localhost:8000/health` **desde el VPS** con reintentos y, si no
 responde, vuelve a la imagen anterior y falla. La etiqueta se exporta al
 compose como `IMAGE_TAG` (`image: ghcr.io/jaisato/inferagate:${IMAGE_TAG:-latest}`):
-tras un release se despliega `latest`; a mano (`workflow_dispatch`, input
-`tag`) se puede desplegar o recuperar una versión concreta (`0.2.0`). El job usa
-el environment `production` de GitHub, donde se pueden exigir revisores.
+tras un release se despliega la etiqueta exacta del tag (`v0.2.0`, que
+`docker.yml` publica junto a `0.2.0`, `0.2` y `latest`), así que relanzar un
+despliegue antiguo vuelve a esa versión; a mano (`workflow_dispatch`, input
+`tag`) se puede desplegar o recuperar cualquier versión publicada. Antes de usar
+el input `tag`, el `compose.yaml` del VPS debe ser ya el del repositorio (el que
+lee `IMAGE_TAG`). El job usa el environment `production` de GitHub.
 
 **Secrets de GitHub Actions necesarios** (del repositorio):
 
@@ -430,8 +434,8 @@ La CI y el despliegue usan los workflows reutilizables de
 |---|---|---|
 | [`ci.yml`](.github/workflows/ci.yml) | push a `master`/PR | `python-ci`: ruff + mypy + pytest en 3.12 (backends mockeados con respx, cobertura ≥ 90 %) + pip-audit informativo + build de validación de la imagen. Job propio: actionlint y `docker compose config` |
 | [`canary.yml`](.github/workflows/canary.yml) | manual (input `alias`) | Evals canarias contra el gateway desplegado; issue automático si hay regresión. Programable descomentando `schedule` |
-| [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | Reutiliza `ci.yml` y, si pasa, build multi-stage → GHCR `ghcr.io/jaisato/inferagate` (`X.Y.Z`, `X.Y`, `latest`) |
-| [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras docker / manual (input `tag`) | `deploy-vps`: SSH al VPS, `compose pull gateway && up -d`, `/health` con reintentos y rollback a la imagen anterior |
+| [`docker.yml`](.github/workflows/docker.yml) | tag `v*` | Reutiliza `ci.yml` y, si pasa, build multi-stage → GHCR `ghcr.io/jaisato/inferagate` (`vX.Y.Z`, `X.Y.Z`, `X.Y`, `latest`) |
+| [`deploy-vps.yml`](.github/workflows/deploy-vps.yml) | tras docker / manual (input `tag`) | `deploy-vps`: SSH al VPS, `compose pull gateway && up -d gateway` con la etiqueta del release, `/health` con reintentos y rollback a la imagen anterior |
 | [`load-test.yml`](.github/workflows/load-test.yml) | manual | k6 dockerizado contra staging (`load/k6_chat.js`) con resumen como artefacto |
 
 Las acciones de terceros van ancladas al SHA del commit (con la versión en un
