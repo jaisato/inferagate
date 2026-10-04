@@ -18,7 +18,7 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -86,6 +86,32 @@ def _all_backends_failed(fallos: list[Exception], detalle: str) -> JSONResponse:
             cabeceras,
         )
     return _error(502, detalle, "upstream_error", "all_backends_failed")
+
+
+async def _con_json(
+    backend: BackendConfig, llamada: Awaitable[httpx.Response]
+) -> tuple[httpx.Response, Any]:
+    """Respuesta del backend y, si es 2xx/3xx, su cuerpo JSON ya parseado.
+
+    Un 200 cuyo cuerpo no es JSON (un proxy intermedio que devuelve HTML, una
+    respuesta truncada) hacía lanzar ``resp.json()`` FUERA del manejo de
+    errores: 500 al cliente y el breaker contaba un éxito. Parseado aquí, dentro
+    de la llamada reintentable, es un fallo del backend como un 502: reintento,
+    fallback al siguiente y fallo en el breaker.
+    """
+    resp = await llamada
+    if resp.status_code >= 400:
+        return resp, None
+    try:
+        return resp, resp.json()
+    except ValueError as exc:  # JSONDecodeError y UnicodeDecodeError
+        raise BackendHTTPError(
+            backend.name, 502, f"respuesta {resp.status_code} sin JSON válido: {resp.text}"
+        ) from exc
+
+
+def _invalid_request(mensaje: str) -> JSONResponse:
+    return _error(400, mensaje, "invalid_request_error", "invalid_request")
 
 
 def _budget_error(auth: AuthContext, exc: BudgetExceeded) -> JSONResponse:
@@ -398,6 +424,13 @@ class Gateway:
 
     async def chat(self, payload: dict[str, Any], auth: AuthContext) -> Response:
         alias = str(payload.get("model", ""))
+        mensajes = payload.get("messages")
+        if mensajes is not None and not (
+            isinstance(mensajes, list) and all(isinstance(m, dict) for m in mensajes)
+        ):
+            # Antes llegaba a los guardarraíles y reventaba con un 500
+            # (``str.get``/``int`` no iterable): es un error del cliente.
+            return _invalid_request("'messages' debe ser una lista de objetos mensaje.")
         # Mensajes tal cual los envió el cliente: la estimación de tokens debe
         # facturar lo recibido, no lo enmascarado por los guardarraíles.
         mensajes_originales = list(payload.get("messages") or [])
@@ -511,9 +544,9 @@ class Gateway:
             intentado = True
             t0 = time.perf_counter()
             try:
-                resp = await self.executor.with_retries(
-                    lambda b=backend: chat_completions(
-                        self.http, b, self._payload_backend(payload, b)
+                resp, cuerpo_json = await self.executor.with_retries(
+                    lambda b=backend: _con_json(
+                        b, chat_completions(self.http, b, self._payload_backend(payload, b))
                     ),
                     backend,
                 )
@@ -540,7 +573,7 @@ class Gateway:
                     cuerpo = {"error": {"message": resp.text, "type": "upstream_error"}}
                 return JSONResponse(cuerpo, status_code=resp.status_code)
 
-            data = sanitize_usage(resp.json())
+            data = sanitize_usage(cuerpo_json)
             uso = data.get("usage") if isinstance(data, dict) else None
             # Sin usage reportado se estima (como en streaming): facturar 0
             # dejaba esas peticiones gratis y fuera del presupuesto.
@@ -732,13 +765,20 @@ class Gateway:
         try:
             entrada = entrada_original
             if auth.pii_mode != "off" and isinstance(entrada, str | list):
-                textos = [entrada] if isinstance(entrada, str) else list(entrada)
-                mensajes = [{"role": "user", "content": t} for t in textos if isinstance(t, str)]
-                mensajes, _ = apply_pii(mensajes, auth.pii_mode)
-                if isinstance(entrada, str):
-                    payload = {**payload, "input": mensajes[0]["content"]}
-                else:
-                    payload = {**payload, "input": [m["content"] for m in mensajes]}
+                elementos = [entrada] if isinstance(entrada, str) else list(entrada)
+                # Solo se analizan los textos; los IDs ya tokenizados (lista de
+                # enteros o lista de listas) no son texto y se reenvían en su
+                # sitio. Antes se reconstruía ``input`` solo con los textos: una
+                # entrada tokenizada llegaba al backend como ``[]`` (y una mixta
+                # perdía sus elementos tokenizados) en el modo por defecto, mask.
+                posiciones = [i for i, e in enumerate(elementos) if isinstance(e, str)]
+                mensajes = [{"role": "user", "content": elementos[i]} for i in posiciones]
+                mensajes, hallazgos = apply_pii(mensajes, auth.pii_mode)
+                if hallazgos:
+                    for i, mensaje in zip(posiciones, mensajes, strict=True):
+                        elementos[i] = mensaje["content"]
+                    nueva = elementos[0] if isinstance(entrada, str) else elementos
+                    payload = {**payload, "input": nueva}
             chain, ab_group = self.router.chain_for(alias)
         except GuardrailBlocked as exc:
             return _error(400, str(exc), "invalid_request_error", f"guardrail_{exc.guardrail}")
@@ -780,8 +820,8 @@ class Gateway:
             intentado = True
             t0 = time.perf_counter()
             try:
-                resp = await self.executor.with_retries(
-                    lambda b=backend: embeddings(self.http, b, payload), backend
+                resp, cuerpo_json = await self.executor.with_retries(
+                    lambda b=backend: _con_json(b, embeddings(self.http, b, payload)), backend
                 )
                 self.executor.success(backend, permiso)
             except (httpx.TransportError, BackendHTTPError) as exc:
@@ -803,7 +843,7 @@ class Gateway:
                     cuerpo = {"error": {"message": resp.text, "type": "upstream_error"}}
                 return JSONResponse(cuerpo, status_code=resp.status_code)
 
-            data = sanitize_usage(resp.json())
+            data = sanitize_usage(cuerpo_json)
             uso = data.get("usage") if isinstance(data, dict) else None
             tokens_in = reported_tokens(uso, "prompt_tokens")
             if tokens_in is None:
@@ -878,6 +918,8 @@ async def post_chat_completions(request: Request):
         payload = await _leer_json(request)
     except ValueError:  # incluye json.JSONDecodeError
         return _error(400, "Cuerpo JSON inválido.", "invalid_request_error", "invalid_json")
+    if not isinstance(payload, dict):
+        return _invalid_request("El cuerpo debe ser un objeto JSON.")
     return await _gateway(request).chat(payload, request.state.auth)
 
 
@@ -888,6 +930,8 @@ async def post_embeddings(request: Request):
         payload = await _leer_json(request)
     except ValueError:  # incluye json.JSONDecodeError
         return _error(400, "Cuerpo JSON inválido.", "invalid_request_error", "invalid_json")
+    if not isinstance(payload, dict):
+        return _invalid_request("El cuerpo debe ser un objeto JSON.")
     return await _gateway(request).embed(payload, request.state.auth)
 
 
