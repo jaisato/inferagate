@@ -22,13 +22,6 @@ on:
 
 permissions: {}
 
-# Un despliegue cada vez y sin cancelar el que está en curso: dos runs
-# solapados (un release seguido de un lanzamiento manual) hacían `pull` y
-# `up -d` del gateway a la vez, y el rollback de uno podía pisar al otro.
-concurrency:
-  group: deploy-vps
-  cancel-in-progress: false
-
 jobs:
   deploy:
     # Tras docker.yml solo si publicó la imagen; a mano, siempre.
