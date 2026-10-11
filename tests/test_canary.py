@@ -1,5 +1,6 @@
 """Runner de evals canarias con gateway mockeado (respx, sin red real)."""
 
+import pytest
 import respx
 import yaml
 from httpx import Response
@@ -95,3 +96,32 @@ def test_evaluate_criteria_regex_latencia_y_json_con_fences():
     assert [c.ok for c in resultados] == [True, True, True]
     lentos = evaluate_criteria([{"type": "max_latency_ms", "value": 100}], "x", 500.0)
     assert lentos[0].ok is False
+
+
+@pytest.mark.parametrize("bad_response", [
+    Response(200, text="<html>upstream unavailable</html>"),
+    Response(200, json={}),
+    Response(200, json={"choices": []}),
+    Response(200, json={"choices": [{"message": {"content": 123}}]}),
+    Response(200, json={"choices": [{"message": {"content": ["unexpected"]}}]}),
+])
+def test_malformed_success_is_reported_and_next_canary_runs(tmp_path, bad_response):
+    for name in ("01_bad", "02_good"):
+        _golden(tmp_path, name, {
+            "id": name, "prompt": "hola",
+            "criteria": [{"type": "max_latency_ms", "value": 10000}],
+        })
+    report = tmp_path / "report.md"
+    with respx.mock(assert_all_called=True) as mock:
+        route = mock.post(f"{GW}/v1/chat/completions").mock(
+            side_effect=[bad_response, Response(200, json=_respuesta("hola"))]
+        )
+        code = main([
+            "--base-url", GW, "--api-key", "test-only",
+            "--golden-dir", str(tmp_path), "--report", str(report), "--threshold", "1",
+        ])
+        assert route.call_count == 2
+    assert code == 1
+    text = report.read_text()
+    assert "1/2" in text and "FALLIDO" in text
+    assert "ERROR:" in text and "`02_good`" in text
