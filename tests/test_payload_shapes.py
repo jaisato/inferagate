@@ -59,7 +59,7 @@ async def test_embeddings_con_pii_mask_conserva_la_forma_de_la_entrada(
 async def test_cuerpo_que_no_es_un_objeto_es_400(client, clave, ruta, cuerpo):
     r = await client.post(ruta, content=json.dumps(cuerpo), headers=_headers(clave))
     assert r.status_code == 400
-    assert r.json()["error"]["code"] == "invalid_request"
+    assert r.json()["error"]["code"] == "invalid_body"
 
 
 @pytest.mark.parametrize(
@@ -77,7 +77,7 @@ async def test_messages_mal_formados_es_400_y_no_llega_al_backend(client, clave,
             headers=_headers(clave),
         )
     assert r.status_code == 400
-    assert r.json()["error"]["code"] == "invalid_request"
+    assert r.json()["error"]["code"] == "invalid_messages"
     assert not ruta.called
 
 
