@@ -121,7 +121,9 @@ class StreamRelay:
                 data = json.loads(chunk)
             except json.JSONDecodeError:
                 return
-            if isinstance(data.get("usage"), dict):
+            # Un chunk JSON que no es objeto («[]», «1») hacía lanzar
+            # ``.get`` y cortaba el stream sin el chunk de error ni [DONE].
+            if isinstance(data, dict) and isinstance(data.get("usage"), dict):
                 uso = data["usage"]
 
         try:

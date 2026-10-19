@@ -1,0 +1,113 @@
+"""Formas del cuerpo que el gateway debe rechazar o reenviar sin deformar."""
+
+import json
+
+import pytest
+import respx
+from httpx import Response
+
+from tests.conftest import chat_response, crear_clave
+
+
+@pytest.fixture
+def clave(app):
+    return crear_clave(app, name="formas", pii_mode="mask")
+
+
+def _headers(clave):
+    return {"Authorization": f"Bearer {clave}"}
+
+
+EMBED_OK = {
+    "object": "list",
+    "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+    "model": "model-emb",
+    "usage": {"prompt_tokens": 3, "total_tokens": 3},
+}
+
+
+@pytest.mark.parametrize(
+    "entrada, esperada",
+    [
+        # Tokenizada: los IDs no son texto y se reenvían intactos.
+        ([101, 102, 103], [101, 102, 103]),
+        ([[101, 102], [103]], [[101, 102], [103]]),
+        # Mezcla: solo se enmascara el texto y se conservan forma y orden.
+        (
+            ["mi email es ana@example.com", [7, 8]],
+            ["mi email es [EMAIL]", [7, 8]],
+        ),
+    ],
+)
+async def test_embeddings_con_pii_mask_conserva_la_forma_de_la_entrada(
+    client, clave, entrada, esperada
+):
+    with respx.mock(assert_all_called=True) as mock:
+        ruta = mock.post("http://backend-emb.test/v1/embeddings").mock(
+            return_value=Response(200, json=EMBED_OK)
+        )
+        r = await client.post(
+            "/v1/embeddings", json={"model": "embed", "input": entrada}, headers=_headers(clave)
+        )
+    assert r.status_code == 200
+    reenviada = json.loads(ruta.calls.last.request.content)["input"]
+    assert reenviada == esperada
+
+
+@pytest.mark.parametrize("ruta", ["/v1/chat/completions", "/v1/embeddings"])
+@pytest.mark.parametrize("cuerpo", [[], "hola", 3, None])
+async def test_cuerpo_que_no_es_un_objeto_es_400(client, clave, ruta, cuerpo):
+    r = await client.post(ruta, content=json.dumps(cuerpo), headers=_headers(clave))
+    assert r.status_code == 400
+    assert r.json()["error"]["code"] == "invalid_request"
+
+
+@pytest.mark.parametrize(
+    "mensajes",
+    ["hola", {"role": "user", "content": "hola"}, ["hola"], [None], 5],
+)
+async def test_messages_mal_formados_es_400_y_no_llega_al_backend(client, clave, mensajes):
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as mock:
+        ruta = mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=chat_response())
+        )
+        r = await client.post(
+            "/v1/chat/completions",
+            json={"model": "fast", "messages": mensajes},
+            headers=_headers(clave),
+        )
+    assert r.status_code == 400
+    assert r.json()["error"]["code"] == "invalid_request"
+    assert not ruta.called
+
+
+async def test_200_sin_json_del_backend_hace_fallback_y_cuenta_como_fallo(app, client, clave):
+    """Un 200 con HTML (proxy intermedio) no es un éxito: fallback, no 500."""
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, text="<html>Bad gateway</html>")
+        )
+        mock.post("http://backend-b.test/v1/chat/completions").mock(
+            return_value=Response(200, json=chat_response(model="model-b"))
+        )
+        r = await client.post(
+            "/v1/chat/completions",
+            json={"model": "fast", "messages": [{"role": "user", "content": "hola"}]},
+            headers=_headers(clave),
+        )
+    assert r.status_code == 200
+    assert r.headers["X-InferaGate-Backend"] == "backend-b"
+    breaker = app.state.gateway.breakers.get("backend-a")
+    assert breaker._failures == 1  # el 200 sin JSON contó como fallo, no como éxito
+
+
+async def test_embeddings_200_sin_json_en_el_unico_backend_es_502(client, clave):
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-emb.test/v1/embeddings").mock(
+            return_value=Response(200, text="no soy json")
+        )
+        r = await client.post(
+            "/v1/embeddings", json={"model": "embed", "input": "hola"}, headers=_headers(clave)
+        )
+    assert r.status_code == 502
+    assert r.json()["error"]["code"] == "all_backends_failed"

@@ -18,9 +18,13 @@ insuficiente o (b) parámetros de generación incompatibles.
 1. **Umbral de similitud coseno 0.95** (configurable con
    `IG_SEMANTIC_CACHE_THRESHOLD`).
 2. **Compatibilidad estricta de parámetros**: un hit solo es válido si el
-   modelo real y el subconjunto de parámetros relevantes (temperature, top_p,
-   max_tokens, n, stop, penalties, seed, response_format, tools) almacenados
-   con la entrada son **exactamente iguales** a los de la petición entrante.
+   modelo real y los parámetros relevantes almacenados con la entrada son
+   **exactamente iguales** a los de la petición entrante. Relevante es todo
+   parámetro salvo los que no cambian el contenido (`stream`,
+   `stream_options`, `user`, `metadata`, `store`; `model` y `messages` van
+   aparte): una lista de inclusión dejaba fuera `max_completion_tokens`,
+   `logprobs`, `modalities`/`audio`, `reasoning_effort`... y dos peticiones
+   distintas compartían entrada.
 3. Embeddings con **fastembed** y un modelo pequeño multilingüe
    (`intfloat/multilingual-e5-small`, ~120 MB, CPU): latencia de milisegundos
    frente a decenas/cientos de ms del LLM que se ahorra.

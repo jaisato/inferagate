@@ -392,3 +392,25 @@ def test_razon_ascii_por_gateway_sin_estado_global(tmp_path, monkeypatch):
         for razon, app in apps.items():
             estimado = app.state.gateway._estimar(texto, "modelo-desconocido")
             assert estimado == 400 // int(razon), (orden, razon)
+
+
+async def test_streaming_chunk_json_que_no_es_objeto_se_reenvia_sin_romper(app, client):
+    """Un chunk JSON válido pero no objeto («[]») hacía lanzar ``.get`` dentro
+    del relay: el stream moría sin [DONE] y sin registrar bien el uso."""
+    clave = crear_clave(app, name="chunk-raro", pii_mode="off")
+    sse = CHUNK_HOLA + b"data: []\n\n" + b"data: 1\n\n" + CHUNK_MUNDO + b"data: [DONE]\n\n"
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, content=sse, headers={"content-type": "text/event-stream"})
+        )
+        r = await client.post(
+            "/v1/chat/completions",
+            json=_peticion(),
+            headers={"Authorization": f"Bearer {clave}"},
+        )
+    assert r.status_code == 200
+    datos = _datos_sse(r.text)
+    assert datos[-1] == "[DONE]"
+    assert "[]" in datos and "1" in datos
+    assert "mundo" in datos[-2]
+    assert _ultima_fila(app) is not None

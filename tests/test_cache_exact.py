@@ -1,5 +1,7 @@
 """Clave canónica de la caché exacta y política de cacheo."""
 
+import pytest
+
 from inferagate.cache.exact import build_key, normalize_messages, should_cache
 from inferagate.settings import Settings
 
@@ -90,3 +92,47 @@ def test_tool_and_named_messages_bypass_text_only_caches():
         assert not should_cache(_payload(messages=[{
             "role": "assistant", "content": "result", **metadata
         }]), AJUSTES)
+
+
+def test_parametros_no_previstos_entran_en_la_clave():
+    """Peticiones que difieren en un parámetro que cambia la respuesta no
+    comparten entrada (antes solo contaba una lista cerrada de parámetros)."""
+    base = {"messages": [{"role": "user", "content": "hola"}], "temperature": 0}
+    claves = {
+        build_key("m", {**base, **extra}, "key:1")
+        for extra in (
+            {},
+            {"max_completion_tokens": 10},
+            {"max_completion_tokens": 1000},
+            {"logprobs": True, "top_logprobs": 3},
+            {"modalities": ["text", "audio"], "audio": {"voice": "alloy", "format": "wav"}},
+            {"reasoning_effort": "high"},
+            {"logit_bias": {"1234": -100}},
+        )
+    }
+    assert len(claves) == 7
+
+
+def test_parametros_que_no_cambian_la_respuesta_no_fragmentan_la_clave():
+    base = {"messages": [{"role": "user", "content": "hola"}], "temperature": 0}
+    variantes = (
+        {},
+        {"user": "u-1", "metadata": {"a": "b"}, "store": False},
+        {"model": "otro-alias", "stream_options": None},
+        {"seed": None},
+    )
+    assert len({build_key("m", {**base, **v}, "key:1") for v in variantes}) == 1
+
+
+@pytest.mark.parametrize(
+    "extra, esperado",
+    [
+        ({"temperature": None}, False),  # null = por defecto (1.0): no se cachea
+        ({"temperature": "alta"}, False),
+        ({"temperature": 0, "n": "dos"}, False),
+        ({"temperature": 0, "n": None}, True),  # null = por defecto (1)
+    ],
+)
+def test_should_cache_no_revienta_con_valores_raros(extra, esperado):
+    payload = {"messages": [{"role": "user", "content": "hola"}], **extra}
+    assert should_cache(payload, AJUSTES) is esperado

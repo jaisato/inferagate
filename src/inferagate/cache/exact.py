@@ -25,19 +25,23 @@ from inferagate.telemetry.metrics import CACHE_EVENTS, CACHE_SAVED_EUR
 
 logger = logging.getLogger("inferagate.cache")
 
-# Parámetros que afectan a la respuesta y por tanto forman parte de la clave.
-RELEVANT_PARAMS = (
-    "temperature",
-    "top_p",
-    "max_tokens",
-    "n",
-    "stop",
-    "presence_penalty",
-    "frequency_penalty",
-    "seed",
-    "response_format",
-    "tools",
-    "tool_choice",
+# Parámetros que NO cambian el contenido de la respuesta y por tanto se excluyen
+# de la clave. Todo lo demás entra: con una lista de inclusión, cualquier
+# parámetro no previsto (``max_completion_tokens``, ``logprobs``,
+# ``modalities``/``audio``, ``reasoning_effort``, ``logit_bias``...) quedaba
+# fuera y dos peticiones distintas compartían entrada; p. ej. una que pedía
+# logprobs o salida de audio recibía la respuesta cacheada de otra sin ellos.
+# Un parámetro desconocido ahora solo fragmenta la caché, nunca la confunde.
+IGNORED_PARAMS = frozenset(
+    {
+        "model",  # la clave usa el modelo real del backend, no el alias
+        "messages",  # entra normalizado aparte
+        "stream",
+        "stream_options",
+        "user",
+        "metadata",
+        "store",
+    }
 )
 
 _WS = re.compile(r"\s+")
@@ -59,8 +63,12 @@ def normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
 
 
 def relevant_params(payload: dict[str, Any]) -> dict[str, Any]:
-    """Subconjunto ordenado y determinista de parámetros que definen la clave."""
-    return {k: payload[k] for k in sorted(RELEVANT_PARAMS) if payload.get(k) is not None}
+    """Parámetros que definen la clave, en orden determinista (``None`` = ausente)."""
+    return {
+        k: payload[k]
+        for k in sorted(payload)
+        if k not in IGNORED_PARAMS and payload[k] is not None
+    }
 
 
 def build_key(model_real: str, payload: dict[str, Any], scope: str | None = None) -> str:
@@ -92,9 +100,19 @@ def should_cache(payload: dict[str, Any], settings: Settings) -> bool:
         return False
     if payload.get("stream"):
         return False
-    if float(payload.get("temperature", 1.0)) > settings.cache_max_temperature:
+    # ``null`` es «el valor por defecto» en la API de OpenAI. Un valor que no es
+    # numérico (``"alta"``) lanzaba aquí un 500: no se cachea y el backend
+    # responde lo que corresponda.
+    temperatura = payload.get("temperature")
+    n = payload.get("n")
+    try:
+        temperatura = 1.0 if temperatura is None else float(temperatura)
+        n = 1 if n is None else int(n)
+    except (TypeError, ValueError, OverflowError):
         return False
-    return int(payload.get("n", 1)) == 1
+    if not temperatura <= settings.cache_max_temperature:  # también NaN
+        return False
+    return n == 1
 
 
 def valid_entry(entry: Any) -> bool:
