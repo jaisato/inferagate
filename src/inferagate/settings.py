@@ -125,3 +125,10 @@ class Settings(BaseSettings):
 
     # --- Telemetría / privacidad ---
     log_prompts: bool = False  # privacy by default: nunca contenido salvo debug explícito
+
+    # --- Límites de la petición ---
+    # Bytes máximos del cuerpo de /v1/chat/completions y /v1/embeddings (413 si se
+    # superan). El cuerpo se lee entero en memoria para parsear el JSON: sin
+    # límite, una sola petición autenticada de cientos de MB agotaba la memoria
+    # del proceso. 32 MiB caben varias imágenes/audios en base64.
+    max_request_bytes: int = Field(default=32 * 1024 * 1024, ge=1024)
