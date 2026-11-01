@@ -264,8 +264,10 @@ async def test_guarded_stream_releases_reservation_if_never_iterated(app):
         return {"type": "http.disconnect"}
 
     respuesta = GuardedStreamResponse(nunca_iterado(), on_close=lambda: liberada.append(True))
+    # Scope HTTP mínimo pero conforme a ASGI: sse-starlette lee `method` para
+    # no abrir el stream en las peticiones HEAD.
     with pytest.raises(ConnectionError):
-        await respuesta({"type": "http"}, receive, send_roto)
+        await respuesta({"type": "http", "method": "POST"}, receive, send_roto)
     assert liberada == [True]
 
 

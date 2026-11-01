@@ -223,8 +223,8 @@ async def test_stream_probe_never_iterated_releases_probe_slot(app):
         respuesta = await app.state.gateway.chat(_peticion(stream=True), auth)
         assert isinstance(respuesta, GuardedStreamResponse)
         assert br.state is BreakerState.HALF_OPEN  # sonda en vuelo, sin veredicto
-        with pytest.raises(ConnectionError):
-            await respuesta({"type": "http"}, receive, send_roto)
+        with pytest.raises(ConnectionError):  # scope ASGI mínimo: sse-starlette lee `method`
+            await respuesta({"type": "http", "method": "POST"}, receive, send_roto)
 
     assert br.state is BreakerState.OPEN  # permiso abandonado → fallo → plaza libre
     assert app.state.budget.in_flight(1) == 0.0  # y la reserva liberada
