@@ -225,7 +225,7 @@ curl -s http://localhost:8000/v1/usage \
   -H "Authorization: Bearer ig-TU_CLAVE" | jq .
 ```
 
-Devuelve el resumen del mes UTC en curso para la API key autenticada (`object`, `key_name`, `monthly_budget_eur`, `persisted_eur`, `in_flight_eur`, `spent_eur`, `remaining_eur`, `budget_ratio`, `exhausted`, `period_start`, `requests`, `cached_requests`, `cached_ratio`, `tokens_in`, `tokens_out` y `by_alias`) sin necesidad de acceso a la base de datos y sigue respondiendo `200 OK` aunque la clave haya alcanzado el 100 % de su presupuesto mensual.
+Devuelve el resumen del mes UTC en curso para la API key autenticada (`object`, `key_name`, `monthly_budget_eur`, `persisted_eur`, `in_flight_eur`, `spent_eur`, `remaining_eur`, `budget_ratio`, `exhausted`, `period_start`, `requests`, `cached_requests`, `cached_ratio`, `tokens_in`, `tokens_out` y `by_alias`). El cliente solo necesita su propia API key (la consulta a la base de datos la hace el gateway, agregada en SQL) y el endpoint sigue respondiendo `200 OK` aunque la clave haya alcanzado el 100 % de su presupuesto mensual.
 
 ## Configuración
 
