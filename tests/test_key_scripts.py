@@ -89,3 +89,16 @@ def test_update_key_unknown_id_fails_cleanly(test_settings):
     create_key("existente", 5.0, settings=test_settings)  # inicializa la BD
     with pytest.raises(ValueError, match="no existe"):
         update_key_cli.update_key(9999, budget=1.0, settings=test_settings)
+
+
+def test_seed_demo_prints_usage_and_chat_examples(test_settings, monkeypatch, capsys):
+    import seed_demo
+
+    monkeypatch.setattr(seed_demo, "Settings", lambda: test_settings)
+    monkeypatch.setattr(sys, "argv", ["seed_demo.py", "--base-url", "http://gw.local"])
+
+    seed_demo.main()
+
+    out = capsys.readouterr().out
+    assert "http://gw.local/v1/usage" in out
+    assert "http://gw.local/v1/chat/completions" in out
