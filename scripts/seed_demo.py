@@ -48,8 +48,10 @@ client = OpenAI(base_url="{base}/v1", api_key="{clave}")
 r = client.chat.completions.create(model="cheap",
     messages=[{{"role": "user", "content": "Dame un haiku sobre gateways"}}])
 print(r.choices[0].message.content)
-PY"""
+PY\n"""
     )
+    print("# 6) Consultar cuota mensual, gasto y ahorro de caché (autoservicio)")
+    print(f'curl -s {base}/v1/usage -H "Authorization: Bearer {clave}" | jq .')
 
 
 if __name__ == "__main__":

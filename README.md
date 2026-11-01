@@ -16,9 +16,11 @@ necesita delante de sus modelos:
 - **Caché de dos niveles**: exacta (Redis) y semántica (fastembed + Qdrant,
   umbral 0.95) con contador de **euros ahorrados**.
 - **Cuotas por API key**: presupuesto mensual en €, aviso al 80 % (cabecera),
-  corte duro al 100 % (HTTP 429) y **reserva del coste estimado** antes de
+  corte duro al 100 % (HTTP 429), **reserva del coste estimado** antes de
   llamar al backend, de modo que N peticiones simultáneas no pueden gastar
-  más que el saldo; registro de uso por petición.
+  más que el saldo, y endpoint de autoservicio **`GET /v1/usage`** (gasto
+  persistido, saldo reservado en vuelo, ahorro acumulado por caché y desglose
+  por alias del mes UTC en curso, consultable incluso con la cuota agotada).
 - **Guardarraíles** al prompt entrante: PII española (DNI/NIE, IBAN, email,
   teléfono) con modos off/mask/block por clave, y detección heurística de
   prompt injection (off/log/block).
@@ -34,7 +36,7 @@ DocuStruct consumen sus LLMs a través de esta pasarela.
 
 ```mermaid
 flowchart LR
-  C1[NormaRAG] & C2[AgentMesh] & C3[DocuStruct] & C4[Clientes SDK OpenAI] --> GW[InferaGate<br/>FastAPI · /v1/chat/completions<br/>/v1/embeddings · /v1/models]
+  C1[NormaRAG] & C2[AgentMesh] & C3[DocuStruct] & C4[Clientes SDK OpenAI] --> GW[InferaGate<br/>FastAPI · /v1/chat/completions<br/>/v1/embeddings · /v1/models · /v1/usage]
   subgraph Nucleo [Núcleo propio]
     GW --> AUTH[API keys<br/>presupuesto € · 80%/100%]
     AUTH --> GUARD[Guardarraíles<br/>PII · injection]
@@ -214,6 +216,15 @@ for chunk in stream:
 Cabeceras útiles de la respuesta: `X-InferaGate-Backend` (backend elegido),
 `X-InferaGate-Cache` (`miss` | `hit-exact` | `hit-semantic` | `bypass`) y
 `X-InferaGate-Budget-Warning` (aparece al superar el 80 % del presupuesto).
+
+**Consultar consumo, presupuesto y ahorro de caché (`GET /v1/usage`):**
+
+```bash
+curl -s http://localhost:8000/v1/usage \
+  -H "Authorization: Bearer ig-TU_CLAVE" | jq .
+```
+
+Devuelve el resumen del mes UTC en curso para la API key autenticada (`monthly_budget_eur`, `spend_eur`, `in_flight_eur`, `effective_spend_eur`, `remaining_eur`, `usage_ratio`, `requests`, `cache_hits`, `saved_by_cache_eur`, `tokens_in`, `tokens_out` y `by_alias`) sin necesidad de acceso a la base de datos y sigue respondiendo `200 OK` aunque la clave haya alcanzado el 100 % de su presupuesto mensual.
 
 ## Configuración
 
