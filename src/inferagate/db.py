@@ -18,6 +18,7 @@ from sqlalchemy import (
     Index,
     Integer,
     String,
+    case,
     create_engine,
     func,
     inspect,
@@ -145,42 +146,48 @@ def monthly_spend_eur(session: Session, key_id: int) -> float:
 
 
 def key_usage_summary(session: Session, key_id: int) -> dict[str, object]:
-    """Resumen de consumo del mes en curso para una API key (peticiones, caché y desglose)."""
+    """Resumen de consumo del mes en curso para una API key (peticiones, caché y desglose).
+
+    Se agrega en SQL (una fila por alias, servida por el índice
+    ``ix_usage_key_ts``) en vez de traer todas las filas del mes y sumarlas en
+    Python: ``/v1/usage`` es la única ruta ``/v1/*`` que sigue respondiendo
+    con el presupuesto agotado y no tiene límite de peticiones por clave, así
+    que una clave con mucho histórico podía provocar lecturas masivas en
+    bucle. El desglose se ordena por alias en Python para no depender de la
+    colación de la base de datos.
+    """
     inicio_utc = month_start()
     inicio = inicio_utc.replace(tzinfo=None)
     filas = session.execute(
         select(
             Usage.alias,
-            Usage.tokens_in,
-            Usage.tokens_out,
-            Usage.cost_eur,
-            Usage.cached,
-        ).where(Usage.key_id == key_id, Usage.ts >= inicio)
+            func.count(),
+            func.sum(case((Usage.cached.is_(True), 1), else_=0)),
+            func.coalesce(func.sum(Usage.tokens_in), 0),
+            func.coalesce(func.sum(Usage.tokens_out), 0),
+            func.coalesce(func.sum(Usage.cost_eur), 0.0),
+        )
+        .where(Usage.key_id == key_id, Usage.ts >= inicio)
+        .group_by(Usage.alias)
     ).all()
 
-    total_reqs = len(filas)
-    cached_reqs = sum(1 for f in filas if f[4])
-    tokens_in = sum(int(f[1]) for f in filas)
-    tokens_out = sum(int(f[2]) for f in filas)
-
+    total_reqs = 0
+    cached_reqs = 0
+    tokens_in = 0
+    tokens_out = 0
     por_alias: dict[str, dict[str, int | float]] = {}
-    for alias, t_in, t_out, coste, cached in filas:
-        item = por_alias.setdefault(
-            alias,
-            {
-                "requests": 0,
-                "cached_requests": 0,
-                "tokens_in": 0,
-                "tokens_out": 0,
-                "cost_eur": 0.0,
-            },
-        )
-        item["requests"] = int(item["requests"]) + 1
-        if cached:
-            item["cached_requests"] = int(item["cached_requests"]) + 1
-        item["tokens_in"] = int(item["tokens_in"]) + int(t_in)
-        item["tokens_out"] = int(item["tokens_out"]) + int(t_out)
-        item["cost_eur"] = round(float(item["cost_eur"]) + float(coste), 6)
+    for alias, peticiones, cacheadas, t_in, t_out, coste in filas:
+        por_alias[alias] = {
+            "requests": int(peticiones),
+            "cached_requests": int(cacheadas or 0),
+            "tokens_in": int(t_in),
+            "tokens_out": int(t_out),
+            "cost_eur": round(float(coste), 6),
+        }
+        total_reqs += int(peticiones)
+        cached_reqs += int(cacheadas or 0)
+        tokens_in += int(t_in)
+        tokens_out += int(t_out)
 
     return {
         "period_start": inicio_utc.date().isoformat(),
