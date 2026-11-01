@@ -153,8 +153,10 @@ def key_usage_summary(session: Session, key_id: int) -> dict[str, object]:
     Python: ``/v1/usage`` es la única ruta ``/v1/*`` que sigue respondiendo
     con el presupuesto agotado y no tiene límite de peticiones por clave, así
     que una clave con mucho histórico podía provocar lecturas masivas en
-    bucle. El desglose se ordena por alias en Python para no depender de la
-    colación de la base de datos.
+    bucle. El coste de cada alias se redondea una sola vez sobre la suma, no
+    fila a fila (el redondeo acumulado se desviaba del total). El desglose se
+    ordena por alias en Python para no depender de la colación de la base de
+    datos.
     """
     inicio_utc = month_start()
     inicio = inicio_utc.replace(tzinfo=None)
@@ -162,7 +164,7 @@ def key_usage_summary(session: Session, key_id: int) -> dict[str, object]:
         select(
             Usage.alias,
             func.count(),
-            func.sum(case((Usage.cached.is_(True), 1), else_=0)),
+            func.coalesce(func.sum(case((Usage.cached.is_(True), 1), else_=0)), 0),
             func.coalesce(func.sum(Usage.tokens_in), 0),
             func.coalesce(func.sum(Usage.tokens_out), 0),
             func.coalesce(func.sum(Usage.cost_eur), 0.0),
@@ -180,14 +182,14 @@ def key_usage_summary(session: Session, key_id: int) -> dict[str, object]:
         por_alias[alias] = {
             "requests": int(peticiones),
             "cached_requests": int(cacheadas or 0),
-            "tokens_in": int(t_in),
-            "tokens_out": int(t_out),
-            "cost_eur": round(float(coste), 6),
+            "tokens_in": int(t_in or 0),
+            "tokens_out": int(t_out or 0),
+            "cost_eur": round(float(coste or 0.0), 6),
         }
         total_reqs += int(peticiones)
         cached_reqs += int(cacheadas or 0)
-        tokens_in += int(t_in)
-        tokens_out += int(t_out)
+        tokens_in += int(t_in or 0)
+        tokens_out += int(t_out or 0)
 
     return {
         "period_start": inicio_utc.date().isoformat(),

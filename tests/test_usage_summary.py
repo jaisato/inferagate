@@ -27,7 +27,12 @@ MUESTRA = [
 
 
 def _resumen_en_python(filas):
-    """Implementación anterior (todas las filas en memoria): es el contrato a conservar."""
+    """Implementación anterior (todas las filas en memoria): el contrato a conservar.
+
+    Única diferencia admitida: aquí el coste por alias se redondeaba fila a
+    fila; la agregación SQL lo redondea una sola vez sobre la suma (por eso
+    se compara con tolerancia de 1e-6).
+    """
     total_reqs = len(filas)
     cached_reqs = sum(1 for f in filas if f[4])
     tokens_in = sum(int(f[1]) for f in filas)

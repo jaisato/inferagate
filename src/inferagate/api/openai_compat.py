@@ -1018,7 +1018,11 @@ async def get_usage(request: Request):
     """Autoservicio de cuota y consumo mensual para la API key autenticada."""
     gw = _gateway(request)
     auth: AuthContext = request.state.auth
-    lectura = await gw.budget.snapshot(auth.key_id)
+    # La lectura que el middleware acaba de tomar bajo el candado de la clave
+    # (la misma que decidió el corte); releerla solo duplicaba la consulta.
+    lectura = auth.budget_snapshot
+    if lectura is None:
+        lectura = await gw.budget.snapshot(auth.key_id)
     resumen = await to_thread.run_sync(_consultar_resumen_uso, gw.session_factory, auth.key_id)
     presupuesto = auth.budget_eur
     gastado = lectura.total_eur

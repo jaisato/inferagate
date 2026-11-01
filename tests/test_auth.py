@@ -150,3 +150,48 @@ async def test_usage_endpoint_devuelve_saldo_desglose_y_funciona_con_presupuesto
     assert agotado["remaining_eur"] == 0.0
     assert agotado["spent_eur"] == 2.3
     assert set(agotado["by_alias"]) == {"fast", "smart"}
+
+
+async def test_usage_endpoint_agrega_solo_el_mes_y_la_clave_propios(app, client):
+    """Agregado en BD: filas de otras claves o del mes anterior no cuentan, y el
+    coste por alias se redondea sobre la suma (no fila a fila)."""
+    from datetime import timedelta
+
+    from inferagate.db import ApiKey, month_start
+
+    clave = crear_clave(app, name="propia", budget=0.0)
+    crear_clave(app, name="ajena", budget=0.0)
+    mes_anterior = month_start().replace(tzinfo=None) - timedelta(days=1)
+    with app.state.session_factory() as session:
+        ids = {k.name: k.id for k in session.query(ApiKey).all()}
+
+        def fila(key_id, alias, coste, cached=False, ts=None):
+            extra = {"ts": ts} if ts is not None else {}
+            return Usage(
+                key_id=key_id, alias=alias, backend="b", model="m", tokens_in=3,
+                tokens_out=2, cost_eur=coste, latency_ms=1.0, cached=cached, **extra,
+            )
+
+        session.add_all(
+            [fila(ids["propia"], "fast", 0.0000004) for _ in range(10)]
+            + [fila(ids["propia"], "smart", 0.25, cached=True)]
+            + [fila(ids["ajena"], "fast", 9.0)]
+            + [fila(ids["propia"], "fast", 7.0, ts=mes_anterior)]
+        )
+        session.commit()
+
+    r = await client.get("/v1/usage", headers={"Authorization": f"Bearer {clave}"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["remaining_eur"] is None  # sin límite
+    assert body["requests"] == 11
+    assert body["cached_requests"] == 1
+    assert body["tokens_in"] == 33
+    assert body["tokens_out"] == 22
+    assert list(body["by_alias"]) == ["fast", "smart"]
+    # 10 × 0,0000004 = 0,000004: redondeando fila a fila daba 0.
+    assert body["by_alias"]["fast"] == {
+        "requests": 10, "cached_requests": 0, "tokens_in": 30, "tokens_out": 20,
+        "cost_eur": 0.000004,
+    }
+    assert body["by_alias"]["smart"]["cached_requests"] == 1
