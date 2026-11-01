@@ -19,8 +19,9 @@ necesita delante de sus modelos:
   corte duro al 100 % (HTTP 429), **reserva del coste estimado** antes de
   llamar al backend, de modo que N peticiones simultáneas no pueden gastar
   más que el saldo, y endpoint de autoservicio **`GET /v1/usage`** (gasto
-  persistido, saldo reservado en vuelo, ahorro acumulado por caché y desglose
-  por alias del mes UTC en curso, consultable incluso con la cuota agotada).
+  persistido, saldo reservado en vuelo, peticiones servidas desde caché y
+  desglose por alias del mes UTC en curso, consultable incluso con la cuota
+  agotada).
 - **Guardarraíles** al prompt entrante: PII española (DNI/NIE, IBAN, email,
   teléfono) con modos off/mask/block por clave, y detección heurística de
   prompt injection (off/log/block).
@@ -217,14 +218,14 @@ Cabeceras útiles de la respuesta: `X-InferaGate-Backend` (backend elegido),
 `X-InferaGate-Cache` (`miss` | `hit-exact` | `hit-semantic` | `bypass`) y
 `X-InferaGate-Budget-Warning` (aparece al superar el 80 % del presupuesto).
 
-**Consultar consumo, presupuesto y ahorro de caché (`GET /v1/usage`):**
+**Consultar consumo, presupuesto y ratio de caché (`GET /v1/usage`):**
 
 ```bash
 curl -s http://localhost:8000/v1/usage \
   -H "Authorization: Bearer ig-TU_CLAVE" | jq .
 ```
 
-Devuelve el resumen del mes UTC en curso para la API key autenticada (`monthly_budget_eur`, `spend_eur`, `in_flight_eur`, `effective_spend_eur`, `remaining_eur`, `usage_ratio`, `requests`, `cache_hits`, `saved_by_cache_eur`, `tokens_in`, `tokens_out` y `by_alias`) sin necesidad de acceso a la base de datos y sigue respondiendo `200 OK` aunque la clave haya alcanzado el 100 % de su presupuesto mensual.
+Devuelve el resumen del mes UTC en curso para la API key autenticada (`object`, `key_name`, `monthly_budget_eur`, `persisted_eur`, `in_flight_eur`, `spent_eur`, `remaining_eur`, `budget_ratio`, `exhausted`, `period_start`, `requests`, `cached_requests`, `cached_ratio`, `tokens_in`, `tokens_out` y `by_alias`) sin necesidad de acceso a la base de datos y sigue respondiendo `200 OK` aunque la clave haya alcanzado el 100 % de su presupuesto mensual.
 
 ## Configuración
 

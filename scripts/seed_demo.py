@@ -50,7 +50,7 @@ r = client.chat.completions.create(model="cheap",
 print(r.choices[0].message.content)
 PY\n"""
     )
-    print("# 6) Consultar cuota mensual, gasto y ahorro de caché (autoservicio)")
+    print("# 6) Consultar cuota mensual, gasto y ratio de caché (autoservicio)")
     print(f'curl -s {base}/v1/usage -H "Authorization: Bearer {clave}" | jq .')
 
 
