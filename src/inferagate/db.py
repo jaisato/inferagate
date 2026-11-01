@@ -18,6 +18,7 @@ from sqlalchemy import (
     Index,
     Integer,
     String,
+    case,
     create_engine,
     func,
     inspect,
@@ -145,51 +146,51 @@ def monthly_spend_eur(session: Session, key_id: int) -> float:
 
 
 def key_usage_summary(session: Session, key_id: int) -> dict[str, object]:
-    """Resumen de consumo del mes en curso para una API key (peticiones, caché y desglose)."""
+    """Resumen de consumo del mes en curso para una API key (peticiones, caché y desglose).
+
+    Se agrega en la BD (``GROUP BY alias``): antes se traían todas las filas
+    del mes a Python, de modo que cada ``GET /v1/usage`` de una clave con
+    mucho tráfico cargaba en memoria (y en el threadpool) cientos de miles de
+    filas. El coste de cada alias se redondea una sola vez sobre la suma, no
+    fila a fila (el redondeo acumulado se desviaba del total).
+    """
     inicio_utc = month_start()
     inicio = inicio_utc.replace(tzinfo=None)
     filas = session.execute(
         select(
             Usage.alias,
-            Usage.tokens_in,
-            Usage.tokens_out,
-            Usage.cost_eur,
-            Usage.cached,
-        ).where(Usage.key_id == key_id, Usage.ts >= inicio)
+            func.count(),
+            func.coalesce(func.sum(case((Usage.cached.is_(True), 1), else_=0)), 0),
+            func.coalesce(func.sum(Usage.tokens_in), 0),
+            func.coalesce(func.sum(Usage.tokens_out), 0),
+            func.coalesce(func.sum(Usage.cost_eur), 0.0),
+        )
+        .where(Usage.key_id == key_id, Usage.ts >= inicio)
+        .group_by(Usage.alias)
+        .order_by(Usage.alias)
     ).all()
 
-    total_reqs = len(filas)
-    cached_reqs = sum(1 for f in filas if f[4])
-    tokens_in = sum(int(f[1]) for f in filas)
-    tokens_out = sum(int(f[2]) for f in filas)
-
-    por_alias: dict[str, dict[str, int | float]] = {}
-    for alias, t_in, t_out, coste, cached in filas:
-        item = por_alias.setdefault(
-            alias,
-            {
-                "requests": 0,
-                "cached_requests": 0,
-                "tokens_in": 0,
-                "tokens_out": 0,
-                "cost_eur": 0.0,
-            },
-        )
-        item["requests"] = int(item["requests"]) + 1
-        if cached:
-            item["cached_requests"] = int(item["cached_requests"]) + 1
-        item["tokens_in"] = int(item["tokens_in"]) + int(t_in)
-        item["tokens_out"] = int(item["tokens_out"]) + int(t_out)
-        item["cost_eur"] = round(float(item["cost_eur"]) + float(coste), 6)
+    por_alias: dict[str, dict[str, int | float]] = {
+        alias: {
+            "requests": int(n),
+            "cached_requests": int(cacheadas or 0),
+            "tokens_in": int(t_in or 0),
+            "tokens_out": int(t_out or 0),
+            "cost_eur": round(float(coste or 0.0), 6),
+        }
+        for alias, n, cacheadas, t_in, t_out, coste in filas
+    }
+    total_reqs = sum(int(item["requests"]) for item in por_alias.values())
+    cached_reqs = sum(int(item["cached_requests"]) for item in por_alias.values())
 
     return {
         "period_start": inicio_utc.date().isoformat(),
         "requests": total_reqs,
         "cached_requests": cached_reqs,
         "cached_ratio": round(cached_reqs / total_reqs, 4) if total_reqs else 0.0,
-        "tokens_in": tokens_in,
-        "tokens_out": tokens_out,
-        "by_alias": dict(sorted(por_alias.items())),
+        "tokens_in": sum(int(item["tokens_in"]) for item in por_alias.values()),
+        "tokens_out": sum(int(item["tokens_out"]) for item in por_alias.values()),
+        "by_alias": por_alias,
     }
 
 
