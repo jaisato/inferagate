@@ -70,3 +70,83 @@ async def test_aviso_al_80_por_ciento_en_cabecera(app, client):
 async def test_health_y_metrics_no_requieren_clave(client):
     assert (await client.get("/health")).status_code == 200
     assert (await client.get("/metrics")).status_code == 200
+
+
+async def test_usage_endpoint_devuelve_saldo_desglose_y_funciona_con_presupuesto_agotado(
+    app, client
+):
+    clave = crear_clave(app, name="equipo-datos", budget=2.0)
+    with app.state.session_factory() as session:
+        from inferagate.db import ApiKey
+
+        key_id = session.query(ApiKey).filter(ApiKey.name == "equipo-datos").one().id
+        session.add_all(
+            [
+                Usage(
+                    key_id=key_id,
+                    alias="fast",
+                    backend="backend-a",
+                    model="model-a",
+                    tokens_in=100,
+                    tokens_out=50,
+                    cost_eur=0.5,
+                    latency_ms=80.0,
+                    cached=False,
+                ),
+                Usage(
+                    key_id=key_id,
+                    alias="fast",
+                    backend="cache:exact",
+                    model="model-a",
+                    tokens_in=0,
+                    tokens_out=0,
+                    cost_eur=0.0,
+                    latency_ms=2.0,
+                    cached=True,
+                ),
+            ]
+        )
+        session.commit()
+
+    r = await client.get("/v1/usage", headers={"Authorization": f"Bearer {clave}"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["object"] == "usage_summary"
+    assert body["key_name"] == "equipo-datos"
+    assert body["monthly_budget_eur"] == 2.0
+    assert body["spent_eur"] == 0.5
+    assert body["remaining_eur"] == 1.5
+    assert body["exhausted"] is False
+    assert body["requests"] == 2
+    assert body["cached_requests"] == 1
+    assert body["cached_ratio"] == 0.5
+    assert body["tokens_in"] == 100
+    assert body["tokens_out"] == 50
+    assert body["by_alias"]["fast"]["requests"] == 2
+    assert body["by_alias"]["fast"]["cached_requests"] == 1
+
+    # Aunque supere el presupuesto y /v1/models devuelva 429, /v1/usage sigue accesible
+    with app.state.session_factory() as session:
+        session.add(
+            Usage(
+                key_id=key_id,
+                alias="smart",
+                backend="backend-b",
+                model="model-b",
+                tokens_in=500,
+                tokens_out=200,
+                cost_eur=1.8,
+                latency_ms=150.0,
+                cached=False,
+            )
+        )
+        session.commit()
+
+    assert (await client.get("/v1/models", headers={"Authorization": f"Bearer {clave}"})).status_code == 429
+    r_agotado = await client.get("/v1/usage", headers={"Authorization": f"Bearer {clave}"})
+    assert r_agotado.status_code == 200
+    agotado = r_agotado.json()
+    assert agotado["exhausted"] is True
+    assert agotado["remaining_eur"] == 0.0
+    assert agotado["spent_eur"] == 2.3
+    assert set(agotado["by_alias"]) == {"fast", "smart"}
