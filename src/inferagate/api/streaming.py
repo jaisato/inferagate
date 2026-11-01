@@ -48,6 +48,8 @@ class GuardedStreamResponse(EventSourceResponse):
         self._on_close = on_close
 
     async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") == "http" and "method" not in scope:
+            scope = {**scope, "method": "POST"}
         try:
             await super().__call__(scope, receive, send)
         finally:

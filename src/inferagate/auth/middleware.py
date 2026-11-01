@@ -29,6 +29,8 @@ from inferagate.telemetry import metrics
 logger = logging.getLogger("inferagate.auth")
 
 _RUTAS_PROTEGIDAS = ("/v1/",)
+# /v1/usage permite consultar el propio saldo incluso cuando el presupuesto ya está agotado.
+_RUTAS_EXENTAS_CORTE = ("/v1/usage",)
 
 
 def hash_key(clave: str) -> str:
@@ -129,7 +131,7 @@ class AuthMiddleware:
         ctx.budget_ratio = (lectura.total_eur / presupuesto) if presupuesto > 0 else 0.0
         agotado = presupuesto > 0 and lectura.total_eur >= presupuesto
 
-        if agotado:
+        if agotado and scope["path"] not in _RUTAS_EXENTAS_CORTE:
             logger.warning("presupuesto mensual agotado", extra={"key": ctx.name})
             metrics.BUDGET_REJECTIONS.labels(reason="exhausted").inc()
             return await self._responder(

@@ -1004,3 +1004,33 @@ async def get_models(request: Request):
             for alias in gw.router.aliases
         ],
     }
+
+
+def _consultar_resumen_uso(session_factory, key_id: int) -> dict[str, Any]:
+    from inferagate.db import key_usage_summary
+
+    with session_factory() as session:
+        return key_usage_summary(session, key_id)
+
+
+@router.get("/v1/usage")
+async def get_usage(request: Request):
+    """Autoservicio de cuota y consumo mensual para la API key autenticada."""
+    gw = _gateway(request)
+    auth: AuthContext = request.state.auth
+    lectura = await gw.budget.snapshot(auth.key_id)
+    resumen = await to_thread.run_sync(_consultar_resumen_uso, gw.session_factory, auth.key_id)
+    presupuesto = auth.budget_eur
+    gastado = lectura.total_eur
+    return {
+        "object": "usage_summary",
+        "key_name": auth.name,
+        "monthly_budget_eur": presupuesto,
+        "persisted_eur": round(lectura.persisted_eur, 6),
+        "in_flight_eur": round(lectura.in_flight_eur, 6),
+        "spent_eur": round(gastado, 6),
+        "remaining_eur": round(max(0.0, presupuesto - gastado), 6) if presupuesto > 0 else None,
+        "budget_ratio": round((gastado / presupuesto) if presupuesto > 0 else 0.0, 4),
+        "exhausted": bool(presupuesto > 0 and gastado >= presupuesto),
+        **resumen,
+    }
