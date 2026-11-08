@@ -76,13 +76,18 @@ Otras decisiones de implementación:
   su `try/finally` sin veredicto (excepción no prevista, stream nunca
   iterado) se registra como fallo; el backend nunca queda bloqueado hasta el
   reinicio.
-- **Los 4xx del cliente no hacen fallback** (400/401/404… se reenvían tal
+- **Los 4xx del cliente no hacen fallback** (400/403/404… se reenvían tal
   cual). Disparan reintentos y salto al siguiente backend los 5xx, los
   timeouts y también **429 y 408**, que describen el estado del backend: un
   `Retry-After` corto (≤ `IG_RETRY_AFTER_MAX_SECONDS`) se respeta antes de
   reintentar; uno largo provoca fallback inmediato. Si todos los backends
   responden 429, el gateway devuelve `429 upstream_rate_limited` con el menor
   `Retry-After` recibido.
+- **Un 401 del backend es un fallo del backend**, no del cliente: rechaza la
+  credencial del gateway (`api_key_env`), que el cliente no puede arreglar.
+  Cuenta en el breaker y salta al siguiente backend sin reintentar, y su
+  cuerpo no se reenvía (algunos proveedores repiten en él parte de la clave
+  rechazada); si no queda ninguno, `502 all_backends_failed`.
 - **Política de cacheo conservadora**: solo no-stream, `temperature <= 0.2` y
   `n == 1`. La clave canónica normaliza whitespace y orden de parámetros.
 - **Cachés aisladas por API key**: la clave exacta incluye el ámbito de la API
