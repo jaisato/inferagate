@@ -111,6 +111,23 @@ async def _con_json(
         ) from exc
 
 
+def _gateway_overloaded(alias: str, backend: BackendConfig) -> JSONResponse:
+    """503 por saturación del propio gateway: todas las conexiones del pool hacia
+    los backends están ocupadas (IG_HTTP_MAX_CONNECTIONS)."""
+    logger.warning(
+        "pool de conexiones a backends agotado; se rechaza la petición",
+        extra={"backend": backend.name},
+    )
+    metrics.REQUESTS_TOTAL.labels(alias=alias, backend=backend.name, status="overloaded").inc()
+    return _error(
+        503,
+        "El gateway está saturado (sin conexiones libres hacia los backends); reintenta.",
+        "server_error",
+        "gateway_overloaded",
+        {"Retry-After": "1"},
+    )
+
+
 def _invalid_request(mensaje: str) -> JSONResponse:
     return _error(400, mensaje, "invalid_request_error", "invalid_request")
 
@@ -552,6 +569,9 @@ class Gateway:
                     backend,
                 )
                 self.executor.success(backend, permiso)
+            except httpx.PoolTimeout:
+                self.executor.release(backend, permiso)
+                return _gateway_overloaded(alias, backend)
             except (httpx.TransportError, BackendHTTPError, BackendCredentialError) as exc:
                 fallos.append(exc)
                 self.executor.failure(backend, permiso)
@@ -710,6 +730,9 @@ class Gateway:
                     cuerpo = {"error": {"message": exc.body, "type": "upstream_error"}}
                 self.executor.success(backend, permiso)  # 4xx no es un fallo del backend
                 return JSONResponse(cuerpo, status_code=exc.status_code)
+            except httpx.PoolTimeout:
+                self.executor.release(backend, permiso)
+                return _gateway_overloaded(alias, backend)
             except (httpx.TransportError, BackendHTTPError, BackendCredentialError) as exc:
                 fallos.append(exc)
                 self.executor.failure(backend, permiso)
@@ -825,6 +848,9 @@ class Gateway:
                     lambda b=backend: _con_json(b, embeddings(self.http, b, payload)), backend
                 )
                 self.executor.success(backend, permiso)
+            except httpx.PoolTimeout:
+                self.executor.release(backend, permiso)
+                return _gateway_overloaded(alias, backend)
             except (httpx.TransportError, BackendHTTPError, BackendCredentialError) as exc:
                 fallos.append(exc)
                 self.executor.failure(backend, permiso)

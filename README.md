@@ -83,6 +83,14 @@ Otras decisiones de implementación:
   reintentar; uno largo provoca fallback inmediato. Si todos los backends
   responden 429, el gateway devuelve `429 upstream_rate_limited` con el menor
   `Retry-After` recibido.
+- **Pool de conexiones agotado = saturación del gateway**, no fallo del
+  backend: el cliente httpx es uno para todos los backends
+  (`IG_HTTP_MAX_CONNECTIONS`, 100 por defecto) y cada stream ocupa una conexión
+  mientras dura. Si la espera de conexión vence, el gateway responde
+  `503 gateway_overloaded` con `Retry-After: 1`, sin reintentar, sin saltar a
+  otro backend (usaría el mismo pool) y sin contar en el breaker: antes cada
+  espera vencida era un fallo del backend sano y unas decenas de streams largos
+  abrían todos los breakers.
 - **Un 401 del backend es un fallo del backend**, no del cliente: rechaza la
   credencial del gateway (`api_key_env`), que el cliente no puede arreglar.
   Cuenta en el breaker y salta al siguiente backend sin reintentar, y su

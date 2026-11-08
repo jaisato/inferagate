@@ -24,7 +24,7 @@ TTFT = Histogram(
 
 REQUESTS_TOTAL = Counter(
     "inferagate_requests_total",
-    "Peticiones por alias, backend y resultado (ok|error|cached)",
+    "Peticiones por alias, backend y resultado (ok|error|cached|overloaded)",
     ["alias", "backend", "status"],
 )
 

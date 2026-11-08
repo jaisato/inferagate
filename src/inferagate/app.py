@@ -61,7 +61,12 @@ def create_app(
     models_cfg = load_models_config(settings.models_config_path)
     prices_cfg = load_prices_config(settings.prices_config_path)
 
-    client = http_client or httpx.AsyncClient()
+    client = http_client or httpx.AsyncClient(
+        limits=httpx.Limits(
+            max_connections=settings.http_max_connections,
+            max_keepalive_connections=settings.http_max_keepalive_connections,
+        )
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
