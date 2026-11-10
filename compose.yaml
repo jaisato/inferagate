@@ -35,6 +35,10 @@ services:
       IG_MODELS_CONFIG_PATH: /app/config/models.yaml
       IG_PRICES_CONFIG_PATH: /app/config/prices.yaml
       IG_SEMANTIC_CACHE_ENABLED: ${IG_SEMANTIC_CACHE_ENABLED:-false}
+      # El contenedor no lee .env: del pool solo le llega lo que se pase aquí.
+      # Los valores por defecto son los de Settings (tests/test_compose_env.py).
+      IG_HTTP_MAX_CONNECTIONS: ${IG_HTTP_MAX_CONNECTIONS:-100}
+      IG_HTTP_MAX_KEEPALIVE_CONNECTIONS: ${IG_HTTP_MAX_KEEPALIVE_CONNECTIONS:-20}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       MISTRAL_API_KEY: ${MISTRAL_API_KEY:-}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
