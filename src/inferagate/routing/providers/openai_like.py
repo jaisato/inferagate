@@ -21,6 +21,10 @@ from inferagate.config import BackendConfig
 # 4xx que describen el estado del backend, no un error del cliente: se tratan
 # como los 5xx (retry con backoff y fallback al siguiente backend).
 RETRYABLE_4XX = frozenset({408, 429})
+# El backend rechaza la credencial DEL GATEWAY (la de `api_key_env`), no la del
+# cliente: reintentar no sirve y el cliente no puede arreglarlo. Es un fallo del
+# backend (breaker y fallback, sin reintentos) y su cuerpo no se reenvia.
+CREDENTIAL_REJECTED_STATUS = 401
 
 
 def is_retryable_status(status_code: int) -> bool:
@@ -74,8 +78,33 @@ class BackendHTTPError(Exception):
         return cls(backend, status_code, body, parse_retry_after(headers.get("retry-after")))
 
 
+class BackendCredentialError(Exception):
+    """HTTP 401 del backend: rechaza la credencial del gateway (`api_key_env`).
+
+    Sin reintentos (``with_retries`` no la captura) pero con fallback al
+    siguiente backend y fallo en su breaker. El cuerpo de la respuesta no se
+    guarda: algunos proveedores repiten en él parte de la clave rechazada
+    («Incorrect API key provided: sk-...abcd») y no debe llegar al cliente.
+    """
+
+    retry_after: float | None = None
+
+    def __init__(self, backend: str, status_code: int = CREDENTIAL_REJECTED_STATUS) -> None:
+        self.backend = backend
+        self.status_code = status_code
+        super().__init__(f"{backend} rechazó la credencial del gateway (HTTP {status_code})")
+
+
+def raise_for_backend_status(backend: str, status_code: int, body: str, headers) -> None:
+    """Lanza la excepción que corresponde a un estado del backend que no es del cliente."""
+    if status_code == CREDENTIAL_REJECTED_STATUS:
+        raise BackendCredentialError(backend, status_code)
+    if is_retryable_status(status_code):
+        raise BackendHTTPError.from_response(backend, status_code, body, headers)
+
+
 class BackendClientError(Exception):
-    """Respuesta 4xx del backend (salvo 408/429): se reenvía sin fallback."""
+    """Respuesta 4xx del backend (salvo 401/408/429): se reenvía sin fallback."""
 
     def __init__(self, backend: str, status_code: int, body: str) -> None:
         self.backend = backend
@@ -103,18 +132,16 @@ def prepare_payload(payload: dict[str, Any], backend: BackendConfig) -> dict[str
 async def chat_completions(
     client: httpx.AsyncClient, backend: BackendConfig, payload: dict[str, Any]
 ) -> httpx.Response:
-    """POST /chat/completions no-stream. 5xx/408/429 → BackendHTTPError; el
-    resto de 4xx se devuelve tal cual (error del cliente: ni retry ni fallback)."""
+    """POST /chat/completions no-stream. 5xx/408/429 → BackendHTTPError; 401 →
+    BackendCredentialError; el resto de 4xx se devuelve tal cual (error del
+    cliente: ni retry ni fallback)."""
     resp = await client.post(
         f"{backend.base_url}/chat/completions",
         json=prepare_payload(payload, backend),
         headers=_headers(backend),
         timeout=backend.timeout,
     )
-    if is_retryable_status(resp.status_code):
-        raise BackendHTTPError.from_response(
-            backend.name, resp.status_code, resp.text, resp.headers
-        )
+    raise_for_backend_status(backend.name, resp.status_code, resp.text, resp.headers)
     return resp
 
 
@@ -128,10 +155,7 @@ async def embeddings(
         headers=_headers(backend),
         timeout=backend.timeout,
     )
-    if is_retryable_status(resp.status_code):
-        raise BackendHTTPError.from_response(
-            backend.name, resp.status_code, resp.text, resp.headers
-        )
+    raise_for_backend_status(backend.name, resp.status_code, resp.text, resp.headers)
     return resp
 
 
@@ -142,7 +166,8 @@ async def stream_chat_completions(
 
     Genera cada línea de datos SSE (sin el prefijo ``data: ``), incluida la
     señal final ``[DONE]``. Si el backend responde 5xx/408/429 antes del primer
-    byte, lanza BackendHTTPError (permite fallback al siguiente backend).
+    byte, lanza BackendHTTPError (permite fallback al siguiente backend); con
+    401, BackendCredentialError (fallback sin reintentos).
     """
     async with client.stream(
         "POST",
@@ -151,6 +176,8 @@ async def stream_chat_completions(
         headers=_headers(backend),
         timeout=backend.timeout,
     ) as resp:
+        if resp.status_code == CREDENTIAL_REJECTED_STATUS:
+            raise BackendCredentialError(backend.name, resp.status_code)
         if is_retryable_status(resp.status_code):
             texto = (await resp.aread()).decode("utf-8", errors="replace")
             raise BackendHTTPError.from_response(

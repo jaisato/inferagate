@@ -49,6 +49,16 @@ class Settings(BaseSettings):
     # backend pide más, se salta al siguiente de la cadena sin esperar.
     retry_after_max_seconds: float = 2.0
 
+    # --- Cliente HTTP hacia los backends ---
+    # Conexiones simultáneas del pool compartido por TODOS los backends (las de
+    # httpx por defecto: 100 y 20 en reposo). Cada stream ocupa una mientras dura.
+    # Con el pool lleno, la petición espera conexión y, si vence, el gateway
+    # responde 503 gateway_overloaded: es saturación propia, no un fallo del
+    # backend (no cuenta en su breaker, ni se reintenta, ni salta a otro backend,
+    # que usaría el mismo pool).
+    http_max_connections: int = Field(default=100, ge=1)
+    http_max_keepalive_connections: int = Field(default=20, ge=0)
+
     # --- Circuit breaker ---
     breaker_failure_threshold: int = 5  # fallos consecutivos para abrir
     breaker_cooldown_seconds: float = 30.0  # tiempo en abierto antes de half-open

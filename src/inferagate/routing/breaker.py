@@ -135,6 +135,17 @@ class CircuitBreaker:
             if self._failures >= self.failure_threshold:
                 self._abrir()
 
+    def release(self, permit: BreakerPermit) -> None:
+        """El permiso sale sin veredicto por un motivo ajeno al backend (el pool
+        de conexiones del propio gateway está lleno): ni éxito ni fallo. Si era la
+        sonda de half-open, libera su plaza para que otra petición pruebe."""
+        with self._lock:
+            if permit.resolved:
+                return
+            permit.resolved = True
+            if self._es_sonda_vigente(permit):
+                self._probe_in_flight = False
+
     def abandon(self, permit: BreakerPermit) -> None:
         """El permiso sale de su ámbito sin veredicto (excepción no capturada,
         stream nunca iterado): cuenta como fallo. Inocuo si ya se resolvió."""

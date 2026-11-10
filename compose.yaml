@@ -13,6 +13,9 @@
 #      el arranque si faltan (una contraseña por defecto del repo es pública).
 #   3. El gateway escucha en IG_BIND_ADDRESS (127.0.0.1 por defecto); en
 #      producción se expone con un proxy inverso con TLS (ver README).
+#   4. Las imágenes de terceros van fijadas a una versión (no `latest`): un
+#      `compose pull` no trae una versión mayor nueva sin revisarla (Grafana o
+#      Prometheus cambian el aprovisionamiento entre mayores). Se suben a mano.
 # ============================================================================
 name: inferagate
 
@@ -32,6 +35,10 @@ services:
       IG_MODELS_CONFIG_PATH: /app/config/models.yaml
       IG_PRICES_CONFIG_PATH: /app/config/prices.yaml
       IG_SEMANTIC_CACHE_ENABLED: ${IG_SEMANTIC_CACHE_ENABLED:-false}
+      # El contenedor no lee .env: del pool solo le llega lo que se pase aquí.
+      # Los valores por defecto son los de Settings (tests/test_compose_env.py).
+      IG_HTTP_MAX_CONNECTIONS: ${IG_HTTP_MAX_CONNECTIONS:-100}
+      IG_HTTP_MAX_KEEPALIVE_CONNECTIONS: ${IG_HTTP_MAX_KEEPALIVE_CONNECTIONS:-20}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       MISTRAL_API_KEY: ${MISTRAL_API_KEY:-}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
@@ -84,7 +91,7 @@ services:
     restart: unless-stopped
 
   qdrant:
-    image: qdrant/qdrant:latest
+    image: qdrant/qdrant:v1.20.0
     profiles: ["semantic"]
     ports:
       - "127.0.0.1:6353:6333"
@@ -93,7 +100,7 @@ services:
     restart: unless-stopped
 
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.15.1
     ports:
       - "127.0.0.1:9090:9090"
     volumes:
@@ -102,7 +109,7 @@ services:
     restart: unless-stopped
 
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:13.2.5
     ports:
       - "127.0.0.1:3000:3000"
     environment:
@@ -117,7 +124,7 @@ services:
     restart: unless-stopped
 
   ollama:
-    image: ollama/ollama:latest
+    image: ollama/ollama:0.40.11
     profiles: ["gpu"]
     ports:
       - "127.0.0.1:11434:11434"

@@ -44,6 +44,10 @@ class BackendExecutor:
     def failure(self, backend: BackendConfig, permit: BreakerPermit) -> None:
         self.breakers.get(backend.name).record_failure(permit)
 
+    def release(self, backend: BackendConfig, permit: BreakerPermit) -> None:
+        """Sin veredicto: el fallo fue del propio gateway (pool lleno), no del backend."""
+        self.breakers.get(backend.name).release(permit)
+
     def abandon(self, backend: BackendConfig, permit: BreakerPermit) -> None:
         """Para el `finally` de quien posee el permiso: si la llamada salió sin
         veredicto (excepción no capturada, stream nunca iterado) cuenta como
@@ -62,6 +66,10 @@ class BackendExecutor:
         for i in range(self._intentos):
             try:
                 return await llamada()
+            except httpx.PoolTimeout:
+                # Sin conexión libre en el pool del gateway: el backend ni se ha
+                # tocado y reintentar solo volvería a esperar el mismo pool.
+                raise
             except (httpx.TransportError, BackendHTTPError) as exc:
                 ultima = exc
                 espera = self._backoff_base * (2**i)
