@@ -29,16 +29,52 @@ services:
     ports:
       - "${IG_BIND_ADDRESS:-127.0.0.1}:8000:8000"
     environment:
+      # Lo que fija este fichero: dentro del stack la base de datos, Redis y Qdrant
+      # son otros servicios y las rutas son las de la imagen. Los valores de estas
+      # cinco en .env.example son los de ejecutar el gateway sin Docker.
       IG_DATABASE_URL: postgresql+psycopg2://inferagate:${POSTGRES_PASSWORD:?define POSTGRES_PASSWORD en .env}@postgres:5432/inferagate
       IG_REDIS_URL: redis://:${REDIS_PASSWORD:?define REDIS_PASSWORD en .env}@redis:6379/0
       IG_QDRANT_URL: http://qdrant:6333
       IG_MODELS_CONFIG_PATH: /app/config/models.yaml
       IG_PRICES_CONFIG_PATH: /app/config/prices.yaml
-      IG_SEMANTIC_CACHE_ENABLED: ${IG_SEMANTIC_CACHE_ENABLED:-false}
-      # El contenedor no lee .env: del pool solo le llega lo que se pase aquí.
-      # Los valores por defecto son los de Settings (tests/test_compose_env.py).
-      IG_HTTP_MAX_CONNECTIONS: ${IG_HTTP_MAX_CONNECTIONS:-100}
-      IG_HTTP_MAX_KEEPALIVE_CONNECTIONS: ${IG_HTTP_MAX_KEEPALIVE_CONNECTIONS:-20}
+      # El resto de los ajustes de .env.example. El contenedor no lee .env: solo le
+      # llega lo que se pase aquí, y lo que falte en esta lista no hace nada en el
+      # stack desplegado. Van SIN valor: Compose le da al contenedor el del entorno
+      # o el de .env si la variable está definida y, si no lo está, no llega (ni
+      # vacía) y manda el valor por defecto de Settings, que aquí no se repite.
+      # No se usa env_file: metería en el gateway las contraseñas de Postgres,
+      # Redis y Grafana. tests/test_compose_env.py vigila la lista.
+      IG_DEBUG:
+      IG_DB_AUTO_CREATE:
+      IG_RETRY_MAX_ATTEMPTS:
+      IG_RETRY_BACKOFF_BASE:
+      IG_RETRY_AFTER_MAX_SECONDS:
+      IG_BREAKER_FAILURE_THRESHOLD:
+      IG_BREAKER_COOLDOWN_SECONDS:
+      IG_BREAKER_PROBE_TIMEOUT_SECONDS:
+      IG_HTTP_MAX_CONNECTIONS:
+      IG_HTTP_MAX_KEEPALIVE_CONNECTIONS:
+      IG_CACHE_ENABLED:
+      IG_CACHE_TTL_SECONDS:
+      IG_CACHE_MAX_TEMPERATURE:
+      IG_SEMANTIC_CACHE_ENABLED:
+      IG_SEMANTIC_CACHE_THRESHOLD:
+      IG_SEMANTIC_CACHE_TTL_SECONDS:
+      IG_SEMANTIC_EMBEDDING_MODEL:
+      IG_SEMANTIC_COLLECTION:
+      IG_PII_DEFAULT_MODE:
+      IG_INJECTION_DEFAULT_MODE:
+      IG_INJECTION_BLOCK_THRESHOLD:
+      IG_BUDGET_WARNING_RATIO:
+      IG_DEFAULT_MONTHLY_BUDGET_EUR:
+      IG_BUDGET_ESTIMATE_MAX_TOKENS:
+      IG_BUDGET_INJECTED_LIMIT_PARAM:
+      IG_BUDGET_ESTIMATE_FILE_REF_TOKENS:
+      IG_BUDGET_ESTIMATE_AUDIO_TOKENS:
+      IG_BUDGET_ESTIMATE_IMAGE_TOKENS:
+      IG_BUDGET_HEURISTIC_ASCII_CHARS_PER_TOKEN:
+      IG_LOG_PROMPTS:
+      IG_MAX_REQUEST_BYTES:
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       MISTRAL_API_KEY: ${MISTRAL_API_KEY:-}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}

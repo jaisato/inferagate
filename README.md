@@ -301,6 +301,14 @@ guardarraíles, presupuesto por defecto…) se configuran con prefijo `IG_` vía
 pydantic-settings. La lista completa y comentada está en
 [`.env.example`](.env.example).
 
+En el stack de compose el contenedor no lee `.env`: `compose.yaml` le pasa al
+gateway esas variables una a una y sin valor, así que las que estén definidas en
+`.env` (o en el entorno) llegan, y las que no, no llegan ni vacías y valen lo que
+`Settings` traiga por defecto. No se usa `env_file`, que le daría también las
+contraseñas de Postgres, Redis y Grafana. Una variable nueva solo hace algo en el
+stack si se añade a esa lista (`tests/test_compose_env.py` lo comprueba). La base
+de datos, Redis, Qdrant y las rutas de `config/` las fija `compose.yaml`.
+
 ## Migraciones de base de datos (Alembic)
 
 El esquema se versiona con [Alembic](https://alembic.sqlalchemy.org/) y es
