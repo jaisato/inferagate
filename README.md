@@ -167,6 +167,8 @@ make up
 
 # 3) Crear una API key (se muestra una sola vez)
 docker compose exec gateway python scripts/create_key.py --name demo --budget 10
+#   sin --pii-mode / --injection-mode la clave nace con IG_PII_DEFAULT_MODE e
+#   IG_INJECTION_DEFAULT_MODE; después se cambian con scripts/update_key.py
 
 # 4) (alternativa dev sin Docker)
 pip install -e ".[dev]"        # runtime de referencia: Python 3.12
