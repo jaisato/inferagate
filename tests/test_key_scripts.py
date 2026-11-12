@@ -104,6 +104,52 @@ def test_seed_demo_prints_usage_and_chat_examples(test_settings, monkeypatch, ca
     assert "http://gw.local/v1/chat/completions" in out
 
 
+def _modos_por_clave(settings) -> dict[str, tuple[str, str]]:
+    factory = make_session_factory(make_engine(settings.database_url))
+    with factory() as session:
+        return {k.name: (k.pii_mode, k.injection_mode) for k in session.query(ApiKey)}
+
+
+def test_create_key_sin_modos_usa_los_de_los_ajustes_y_los_propios_mandan(
+    test_settings, monkeypatch
+):
+    """`create_key` es el sitio donde se decide el modo de una clave nueva. Quien la
+    llama sin modos (como `seed_demo`) tiene que recibir los de los ajustes, no unos
+    fijos: IG_PII_DEFAULT_MODE e IG_INJECTION_DEFAULT_MODE no hacían nada."""
+    import seed_demo
+
+    ajustes = test_settings.model_copy(
+        update={"pii_default_mode": "block", "injection_default_mode": "off"}
+    )
+
+    create_key("sin-modos", 5.0, settings=ajustes)
+    create_key("con-modos", 5.0, "mask", "log", settings=ajustes)
+    monkeypatch.setattr(seed_demo, "Settings", lambda: ajustes)
+    monkeypatch.setattr(sys, "argv", ["seed_demo.py"])
+    seed_demo.main()
+
+    assert _modos_por_clave(ajustes) == {
+        "sin-modos": ("block", "off"),
+        "con-modos": ("mask", "log"),
+        "demo": ("block", "off"),
+    }
+
+
+def test_cambiar_el_modo_por_defecto_no_cambia_las_claves_que_ya_existen(test_settings):
+    """El modo se guarda en la clave al crearla: el ajuste solo cuenta para las nuevas."""
+    create_key("de-antes", 5.0, settings=test_settings)  # mask y log, los de siempre
+    estrictos = test_settings.model_copy(
+        update={"pii_default_mode": "block", "injection_default_mode": "block"}
+    )
+
+    create_key("de-despues", 5.0, settings=estrictos)
+
+    assert _modos_por_clave(estrictos) == {
+        "de-antes": ("mask", "log"),
+        "de-despues": ("block", "block"),
+    }
+
+
 async def test_create_key_cli_inherits_default_guardrail_modes_and_allows_override(
     test_settings, dummy_redis, monkeypatch, capsys
 ):
