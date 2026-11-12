@@ -28,6 +28,10 @@ COPY --chown=app:app evals ./evals
 COPY --chown=app:app alembic.ini ./alembic.ini
 COPY --chown=app:app alembic ./alembic
 COPY --chown=app:app --chmod=755 scripts/entrypoint.sh /app/entrypoint.sh
+# Los CLI de claves, que el README ejecuta dentro del contenedor
+# (`docker compose exec gateway python scripts/create_key.py ...`). Solo los .py:
+# el entrypoint ya tiene su sitio en /app/entrypoint.sh.
+COPY --chown=app:app scripts/*.py ./scripts/
 
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
