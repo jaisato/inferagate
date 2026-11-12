@@ -323,7 +323,8 @@ desarrollo local; los tests lo usan.
 
 - **Docker**: el entrypoint de la imagen ejecuta `alembic upgrade head` antes
   de arrancar uvicorn (`IG_RUN_MIGRATIONS=false` lo desactiva si migra otro
-  job o hay varias réplicas).
+  job o hay varias réplicas; en el stack de compose se pone en `.env`, que
+  `compose.yaml` se la pasa al contenedor).
 - **Sin Docker**: `alembic upgrade head` (o `make migrate`) antes del primer
   arranque y tras cada actualización.
 - **BD creada con versiones anteriores** (tablas sin `alembic_version`): el
