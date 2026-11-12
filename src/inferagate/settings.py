@@ -103,9 +103,9 @@ class Settings(BaseSettings):
     semantic_collection: str = "inferagate_semantic_cache"
     semantic_embedding_model: str = "intfloat/multilingual-e5-small"
 
-    # --- Guardarraíles (modo por defecto; cada API key puede sobrescribirlo) ---
-    pii_default_mode: str = "mask"  # off | mask | block
-    injection_default_mode: str = "log"  # off | log | block
+    # --- Guardarraíles (modo por defecto al crear cada API key; sobrescribible por clave) ---
+    pii_default_mode: Literal["off", "mask", "block"] = "mask"
+    injection_default_mode: Literal["off", "log", "block"] = "log"
     injection_block_threshold: float = 0.7  # score >= umbral dispara la acción
 
     # --- Presupuestos ---

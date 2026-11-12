@@ -96,6 +96,8 @@ def test_un_ajuste_de_texto_definido_vacio_se_queda_vacio(campo, monkeypatch):
         ("IG_DEBUG", "quizá"),
         ("IG_BUDGET_INJECTED_LIMIT_PARAM", "max"),
         ("IG_HTTP_MAX_CONNECTIONS", "0"),
+        ("IG_PII_DEFAULT_MODE", "log"),
+        ("IG_INJECTION_DEFAULT_MODE", "mask"),
     ],
 )
 def test_un_valor_que_no_vale_sigue_sin_dejar_arrancar(variable, valor, monkeypatch):
