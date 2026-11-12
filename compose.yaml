@@ -75,6 +75,9 @@ services:
       IG_BUDGET_HEURISTIC_ASCII_CHARS_PER_TOKEN:
       IG_LOG_PROMPTS:
       IG_MAX_REQUEST_BYTES:
+      # Esta no es de Settings: la lee el entrypoint de la imagen antes de arrancar
+      # el gateway. `false` salta `alembic upgrade head`. También va sin valor.
+      IG_RUN_MIGRATIONS:
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       MISTRAL_API_KEY: ${MISTRAL_API_KEY:-}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}

@@ -9,6 +9,9 @@ entorno o el de `.env` si la variable está definida y, si no lo está, no llega
 manda el valor por defecto de `Settings`. Así los valores por defecto están en un
 solo sitio. No se usa `env_file`, que metería en el gateway las contraseñas de
 Postgres, Redis y Grafana.
+
+Lo mismo vale para las variables que no lee `Settings` sino el entrypoint de la
+imagen (`IG_RUN_MIGRATIONS`): se pasan igual, y aquí se declaran aparte.
 """
 
 from __future__ import annotations
@@ -37,8 +40,14 @@ FIJADAS_POR_COMPOSE = {
 NO_SE_PASAN = {
     "IG_BIND_ADDRESS": "la usa compose.yaml para publicar el puerto 8000 en el host; "
     "el gateway no la lee",
-    "IG_RUN_MIGRATIONS": "la lee scripts/entrypoint.sh, no Settings; .env.example solo "
-    "la nombra en un comentario",
+}
+
+# Variables IG_ que se pasan al contenedor y no son un ajuste de Settings: las lee
+# scripts/entrypoint.sh antes de arrancar el gateway. Sin pasarlas, ponerlas en .env
+# no hacía nada en el stack.
+LEE_EL_ENTRYPOINT = {
+    "IG_RUN_MIGRATIONS": "`false` salta `alembic upgrade head` (migra otro proceso, o "
+    "hay varias réplicas)",
 }
 
 
@@ -75,9 +84,29 @@ def test_cada_ajuste_documentado_llega_al_gateway_o_tiene_su_excepcion():
     assert set(NO_SE_PASAN) <= documentadas - pasadas
 
 
-def test_todo_lo_que_se_pasa_es_un_campo_de_settings():
-    desconocidas = sorted(v for v in _entorno_del_gateway() if _campo(v) not in Settings.model_fields)
-    assert not desconocidas, f"compose.yaml pasa variables que Settings no lee: {desconocidas}"
+def test_todo_lo_que_se_pasa_lo_lee_settings_o_el_entrypoint():
+    desconocidas = sorted(
+        variable
+        for variable in _entorno_del_gateway()
+        if _campo(variable) not in Settings.model_fields and variable not in LEE_EL_ENTRYPOINT
+    )
+    assert not desconocidas, (
+        f"compose.yaml pasa variables que no lee nadie: {desconocidas}. O son un campo de "
+        "Settings o van en LEE_EL_ENTRYPOINT"
+    )
+
+
+def test_las_variables_del_entrypoint_llegan_al_contenedor_y_el_entrypoint_las_lee():
+    entrypoint = (RAIZ / "scripts" / "entrypoint.sh").read_text(encoding="utf-8")
+    codigo = "\n".join(
+        linea for linea in entrypoint.splitlines() if not linea.lstrip().startswith("#")
+    )
+
+    for variable in LEE_EL_ENTRYPOINT:
+        assert variable in _sin_valor(), f"compose.yaml no pasa {variable} al gateway"
+        assert f"${{{variable}" in codigo, f"scripts/entrypoint.sh no lee {variable}"
+        # Si fuese un campo de Settings no haría falta declararla aquí
+        assert _campo(variable) not in Settings.model_fields
 
 
 def test_los_ajustes_se_pasan_sin_valor_y_sin_repetir_el_de_settings():
@@ -96,7 +125,7 @@ def test_copiar_env_example_a_env_no_cambia_ningun_ajuste(monkeypatch):
     por_defecto = Settings(_env_file=None)
 
     ejemplo = dict(re.findall(r"^(IG_[A-Z0-9_]+)=(.*)$", _env_example(), flags=re.MULTILINE))
-    pasadas = _sin_valor()
+    pasadas = _sin_valor() - set(LEE_EL_ENTRYPOINT)  # los ajustes de Settings
     assert pasadas <= set(ejemplo)
     for nombre in pasadas:
         monkeypatch.setenv(nombre, ejemplo[nombre].strip())

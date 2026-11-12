@@ -6,9 +6,9 @@ Los ficheros declarativos (models.yaml / prices.yaml) se referencian por ruta.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from inferagate.api.image_size import MAX_TOKENS_IMAGEN_HIGH
@@ -25,6 +25,30 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="IG_", env_file=".env", env_file_encoding="utf-8", extra="ignore"
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _vacio_es_el_valor_por_defecto(cls, valores: Any) -> Any:
+        """Un ajuste que no es de texto, definido vacío, vale su valor por defecto.
+
+        `IG_CACHE_TTL_SECONDS=` en `.env` le llega al contenedor como cadena vacía
+        (compose pasa las variables tal cual), y una cadena vacía no es un número, ni
+        un booleano, ni una opción de una lista cerrada: el gateway no arrancaba.
+        Dejarla vacía es ahora lo mismo que no ponerla.
+
+        En un ajuste de texto la cadena vacía sí es un valor, y no se toca: con
+        `IG_REDIS_URL=` el gateway arranca sin Redis, y con `IG_DATABASE_URL=` no
+        arranca, que es mejor que usar la SQLite por defecto sin avisar. Por eso no se
+        usa `env_ignore_empty` de pydantic-settings, que descarta también esas.
+        """
+        if not isinstance(valores, dict):
+            return valores
+        campos = cls.model_fields
+        return {
+            nombre: valor
+            for nombre, valor in valores.items()
+            if valor != "" or nombre not in campos or campos[nombre].annotation is str
+        }
 
     # --- Núcleo ---
     app_name: str = "InferaGate"

@@ -304,7 +304,9 @@ pydantic-settings. La lista completa y comentada está en
 En el stack de compose el contenedor no lee `.env`: `compose.yaml` le pasa al
 gateway esas variables una a una y sin valor, así que las que estén definidas en
 `.env` (o en el entorno) llegan, y las que no, no llegan ni vacías y valen lo que
-`Settings` traiga por defecto. No se usa `env_file`, que le daría también las
+`Settings` traiga por defecto. Una definida vacía llega como cadena vacía: en un
+ajuste numérico, booleano o de lista cerrada vale su valor por defecto, y en uno
+de texto se queda vacía. No se usa `env_file`, que le daría también las
 contraseñas de Postgres, Redis y Grafana. Una variable nueva solo hace algo en el
 stack si se añade a esa lista (`tests/test_compose_env.py` lo comprueba). La base
 de datos, Redis, Qdrant y las rutas de `config/` las fija `compose.yaml`.
@@ -323,7 +325,8 @@ desarrollo local; los tests lo usan.
 
 - **Docker**: el entrypoint de la imagen ejecuta `alembic upgrade head` antes
   de arrancar uvicorn (`IG_RUN_MIGRATIONS=false` lo desactiva si migra otro
-  job o hay varias réplicas).
+  job o hay varias réplicas; en el stack de compose se pone en `.env`, que
+  `compose.yaml` se la pasa al contenedor).
 - **Sin Docker**: `alembic upgrade head` (o `make migrate`) antes del primer
   arranque y tras cada actualización.
 - **BD creada con versiones anteriores** (tablas sin `alembic_version`): el
