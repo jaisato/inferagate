@@ -4,6 +4,7 @@ error + [DONE] cuando el backend se corta en pleno streaming."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import types
@@ -15,7 +16,8 @@ from httpx import Response
 
 from inferagate.api import openai_compat
 from inferagate.api.usage import TOKENS_CEBADO_RESPUESTA, TOKENS_POR_MENSAJE
-from inferagate.db import Usage
+from inferagate.auth.middleware import AuthContext
+from inferagate.db import ApiKey, Usage
 from tests.conftest import crear_clave
 
 CHUNK_HOLA = (
@@ -414,3 +416,63 @@ async def test_streaming_chunk_json_que_no_es_objeto_se_reenvia_sin_romper(app, 
     assert "[]" in datos and "1" in datos
     assert "mundo" in datos[-2]
     assert _ultima_fila(app) is not None
+
+
+class _FlujoLento(httpx.AsyncByteStream):
+    """Stream SSE que entrega un chunk y después tarda: el cliente corta antes."""
+
+    async def __aiter__(self):
+        yield CHUNK_HOLA
+        await asyncio.sleep(30)  # el cliente se va mucho antes
+        yield CHUNK_MUNDO + b"data: [DONE]\n\n"
+
+
+async def test_stream_cortado_por_el_cliente_se_factura(app):
+    """El cliente corta el stream tras recibir contenido: la fila de uso se
+    escribe igual y el coste cuenta en el presupuesto.
+
+    sse-starlette cancela el ámbito anyio de la respuesta al detectar la
+    desconexión, y esa cancelación se repite en cada `await` del `finally` del
+    relay: la escritura de la fila se interrumpía y el coste pendiente se
+    descartaba, así que cortar el stream antes del final salía gratis.
+    """
+    crear_clave(app, name="corta-cliente", pii_mode="off")
+    with app.state.session_factory() as session:
+        key_id = session.query(ApiKey).filter_by(name="corta-cliente").one().id
+    auth = AuthContext(
+        key_id=key_id, name="corta-cliente", pii_mode="off", injection_mode="off",
+        budget_ratio=0.0, budget_eur=100.0,
+    )
+    desconectado = asyncio.Event()
+    cuerpos: list[bytes] = []
+
+    async def send(mensaje):
+        if mensaje["type"] == "http.response.body" and mensaje.get("body"):
+            cuerpos.append(mensaje["body"])
+            desconectado.set()  # el cliente se va tras el primer chunk
+
+    async def receive():
+        await desconectado.wait()
+        return {"type": "http.disconnect"}
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(
+                200, stream=_FlujoLento(), headers={"content-type": "text/event-stream"}
+            )
+        )
+        respuesta = await app.state.gateway.chat({**_peticion(), "max_tokens": 50}, auth)
+        await asyncio.wait_for(
+            respuesta({"type": "http", "method": "POST", "headers": []}, receive, send), 10
+        )
+
+    assert len(cuerpos) == 1 and b"Hola" in cuerpos[0]  # se cortó a mitad
+    with app.state.session_factory() as session:
+        filas = session.query(Usage).filter_by(key_id=key_id).all()
+    assert len(filas) == 1
+    fila = filas[0]
+    # Sin usage del backend: entrada estimada y salida liquidada a la reservada.
+    assert fila.tokens_in == _entrada_estimada("Saluda")
+    assert fila.tokens_out == 50
+    assert fila.cost_eur > 0
+    assert app.state.budget.in_flight(key_id) == 0.0  # liquidado, nada colgando

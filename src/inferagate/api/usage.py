@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from anyio import to_thread
+from anyio import CancelScope, to_thread
 
 from inferagate.api.image_size import (
     MAX_TOKENS_IMAGEN_HIGH,
@@ -367,6 +367,13 @@ class UsageRecorder:
         mientras la fila no está confirmada, el coste vive como gasto pendiente
         en el ledger para que el corte de presupuesto lo vea aunque la
         escritura tarde.
+
+        La escritura no se puede cancelar: el `finally` del relay SSE llama
+        aquí cuando el cliente corta el stream, y sse-starlette lo hace
+        cancelando el ámbito anyio de la respuesta. Esa cancelación se repite
+        en cada `await` del ámbito, así que la fila no llegaba a escribirse y el
+        `finally` de abajo descartaba el coste pendiente: el stream cortado
+        salía gratis y fuera del presupuesto.
         """
 
         def _insertar() -> None:
@@ -392,7 +399,8 @@ class UsageRecorder:
         else:
             self.ledger.add_pending(auth.key_id, cost_eur)
         try:
-            await to_thread.run_sync(_insertar)
+            with CancelScope(shield=True):
+                await to_thread.run_sync(_insertar)
         finally:
             self.ledger.discard_pending(auth.key_id, cost_eur)
 
