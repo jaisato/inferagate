@@ -446,12 +446,19 @@ delante va un proxy inverso con TLS automático y rate limiting por IP
 
 ```text
 gateway.example.com {
+    # /metrics no tiene autenticación: es para el Prometheus del stack, que lo
+    # lee por la red interna de compose (gateway:8000), no por el proxy.
+    respond /metrics 404
     reverse_proxy 127.0.0.1:8000
 }
 ```
 
-Si el proxy corre en Docker (p. ej. Traefik), conéctalo a la red del compose y
-apunta a `gateway:8000`. `IG_BIND_ADDRESS=0.0.0.0` publica el puerto en todas
+`/metrics` no pide clave (Prometheus lo lee directamente en `gateway:8000`), así
+que el proxy no debe publicarlo: con un `reverse_proxy` a secas, cualquiera veía
+desde fuera los backends de cada alias, el estado de sus breakers, el volumen de
+peticiones y el gasto en €. Si el proxy corre en Docker (p. ej. Traefik),
+conéctalo a la red del compose, apunta a `gateway:8000` y excluye igualmente
+`/metrics`. `IG_BIND_ADDRESS=0.0.0.0` publica el puerto en todas
 las interfaces: úsalo solo con un firewall de red delante (Docker se salta las
 reglas de UFW del host).
 
