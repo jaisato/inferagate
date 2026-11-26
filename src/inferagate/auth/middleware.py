@@ -33,6 +33,22 @@ _RUTAS_PROTEGIDAS = ("/v1/",)
 _RUTAS_EXENTAS_CORTE = ("/v1/usage",)
 
 
+def _ruta(scope) -> str:
+    """Ruta sin el ``root_path``: la misma con la que enruta Starlette.
+
+    Uvicorn con ``--root-path /prefijo`` (despliegue detrás de un proxy bajo un
+    subpath) antepone el prefijo a ``scope["path"]`` y Starlette lo quita al
+    enrutar. Comparar la ruta completa con ``/v1/`` dejaba todo /v1/* fuera del
+    middleware: ``/v1/models`` respondía sin clave y el resto daba 500 (sin
+    contexto de autenticación en ``request.state``).
+    """
+    ruta: str = scope["path"]
+    raiz: str = scope.get("root_path", "")
+    if raiz and ruta.startswith(raiz) and ruta[len(raiz) : len(raiz) + 1] in ("", "/"):
+        return ruta[len(raiz) :]
+    return ruta
+
+
 def hash_key(clave: str) -> str:
     """SHA-256 hex de la API key (lo único que se persiste)."""
     return hashlib.sha256(clave.encode("utf-8")).hexdigest()
@@ -97,7 +113,7 @@ class AuthMiddleware:
         self.ledger = ledger if ledger is not None else BudgetLedger(session_factory)
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or not scope["path"].startswith(_RUTAS_PROTEGIDAS):
+        if scope["type"] != "http" or not _ruta(scope).startswith(_RUTAS_PROTEGIDAS):
             return await self.app(scope, receive, send)
 
         headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
@@ -131,7 +147,7 @@ class AuthMiddleware:
         ctx.budget_ratio = (lectura.total_eur / presupuesto) if presupuesto > 0 else 0.0
         agotado = presupuesto > 0 and lectura.total_eur >= presupuesto
 
-        if agotado and scope["path"] not in _RUTAS_EXENTAS_CORTE:
+        if agotado and _ruta(scope) not in _RUTAS_EXENTAS_CORTE:
             logger.warning("presupuesto mensual agotado", extra={"key": ctx.name})
             metrics.BUDGET_REJECTIONS.labels(reason="exhausted").inc()
             return await self._responder(
