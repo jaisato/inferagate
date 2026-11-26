@@ -3,9 +3,13 @@ española, checksum de IBAN y tokens largos legítimos (JWT/API keys)."""
 
 from __future__ import annotations
 
+import random
+import re
+import time
+
 import pytest
 
-from inferagate.guardrails import GuardrailBlocked
+from inferagate.guardrails import GuardrailBlocked, pii
 from inferagate.guardrails.injection import score_messages, score_text
 from inferagate.guardrails.pii import apply_pii, iban_valido, mask_text
 
@@ -84,3 +88,47 @@ def test_non_text_parts_pass_through_unchanged():
     assert hallazgos == 1
     assert salida[0]["content"] == "Mi DNI es [DNI]"
     assert salida[1] is msgs[1]  # mensaje solo-imagen: mismo objeto, sin copiar
+
+
+# --- Coste lineal (ReDoS) -------------------------------------------------------
+
+_EMAIL_ORIGINAL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def test_emails_mismo_resultado_que_la_expresion_original():
+    """`_enmascarar_emails` es `RE_EMAIL.subn` en tiempo lineal: mismo texto y
+    mismo número de hallazgos, también con emails pegados unos a otros."""
+    rng = random.Random(20261122)
+    alfabeto = "ab.@5_-c Z%+x"
+    for _ in range(20_000):
+        texto = "".join(rng.choice(alfabeto) for _ in range(rng.randint(0, 40)))
+        assert pii._enmascarar_emails(texto) == _EMAIL_ORIGINAL.subn("[EMAIL]", texto), texto
+    pegados = "a@b.cc5x@d.ee y a@b.cc_y@d.ee"
+    assert pii._enmascarar_emails(pegados) == _EMAIL_ORIGINAL.subn("[EMAIL]", pegados)
+
+
+@pytest.mark.parametrize(
+    "texto",
+    [
+        "a" * 400_000,  # racha sin «@»: la parte local se reintentaba en cada posición
+        "a@" + "a" * 400_000,  # dominio sin punto tras la «@»
+        "a." * 200_000,
+    ],
+    ids=["letras", "dominio_sin_punto", "puntos"],
+)
+def test_enmascarado_pii_es_lineal(texto):
+    """400 000 caracteres: con `RE_EMAIL.subn` eran minutos con el bucle de
+    eventos bloqueado (40 000 ya tardaban ~3 s); ahora, milisegundos."""
+    t0 = time.perf_counter()
+    res = mask_text(texto)
+    assert time.perf_counter() - t0 < 2.0
+    assert res.findings == {}
+
+
+def test_blob_base64_lineal_y_mismo_resultado():
+    rachas_de_199 = ("a" * 199 + "!") * 2_000
+    t0 = time.perf_counter()
+    assert score_text(rachas_de_199) == 0.0
+    assert time.perf_counter() - t0 < 2.0
+    assert score_text("!" + "a" * 200) == pytest.approx(0.2)
+    assert score_text("x" * 199 + "/" + "A" * 50 + "==") == pytest.approx(0.2)
