@@ -53,32 +53,21 @@ def reported_tokens(uso: Any, campo: str) -> int | None:
     return int(valor)
 
 
-def _anular_no_finitos(valor: Any) -> Any:
+def anular_no_finitos(valor: Any) -> Any:
     """Copia de ``valor`` con los float no finitos anulados, a cualquier nivel.
 
-    Los enteros (aunque tengan cientos de dígitos) se dejan tal cual: nunca se
-    convierten a float y JSON los serializa sin problema."""
+    ``1e400`` llega como ``inf`` al parsear y ``NaN``/``-Infinity`` como sus
+    float; sin anularlos, el JSON estricto de la respuesta al cliente fallaba
+    (ver ``_RespuestaBackend`` en openai_compat). Los enteros (aunque tengan
+    cientos de dígitos) se dejan tal cual: nunca se convierten a float y JSON
+    los serializa sin problema."""
     if isinstance(valor, float) and not math.isfinite(valor):
         return None
     if isinstance(valor, dict):
-        return {clave: _anular_no_finitos(v) for clave, v in valor.items()}
+        return {clave: anular_no_finitos(v) for clave, v in valor.items()}
     if isinstance(valor, list):
-        return [_anular_no_finitos(v) for v in valor]
+        return [anular_no_finitos(v) for v in valor]
     return valor
-
-
-def sanitize_usage(data: Any) -> Any:
-    """Anula (``None``) los números no finitos de ``usage`` en una respuesta,
-    también en sus detalles anidados (``prompt_tokens_details``...).
-
-    ``1e400`` llega como ``inf`` al parsear; reenviarlo tal cual hace fallar
-    la serialización JSON estricta de la respuesta (500 tras consumir el
-    backend) y ensuciaría la caché. Sin valor, el cliente ve «no reportado»
-    y la facturación estima, igual que :func:`reported_tokens`.
-    """
-    if isinstance(data, dict) and isinstance(data.get("usage"), dict | list):
-        data["usage"] = _anular_no_finitos(data["usage"])
-    return data
 
 
 def _texto(valor: Any) -> str:

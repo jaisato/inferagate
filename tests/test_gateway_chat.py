@@ -961,3 +961,129 @@ def test_parametro_de_limite_validado():
     assert BackendConfig(**base).injected_limit_param is None
     with pytest.raises(ValidationError):
         BackendConfig(**base, injected_limit_param="limit")
+
+
+def _json_estricto(texto: str):
+    return json.loads(texto, parse_constant=lambda c: pytest.fail(f"constante {c} en la respuesta"))
+
+
+async def test_no_finitos_fuera_de_usage_no_dan_500_ni_envenenan_la_cache(app, client, clave):
+    """Un backend en Python con `json.dumps` por defecto emite `-Infinity`/`NaN`
+    (p. ej. en logprobs) y `1e400` llega como inf: solo se anulaban en `usage`,
+    así que la respuesta daba 500 tras facturar y la entrada cacheada repetía el
+    500 en cada acierto. Ahora se anulan a cualquier nivel."""
+    cuerpo = (
+        '{"id":"x","object":"chat.completion","created":1,"model":"model-a",'
+        '"choices":[{"index":0,"message":{"role":"assistant","content":"Hola"},'
+        '"logprobs":{"content":[{"token":"Hola","logprob":-Infinity,'
+        '"top_logprobs":[{"token":"Adiós","logprob":NaN,"x":1e400}]}]},'
+        '"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":2}}'
+    )
+    peticion = _peticion(messages=[{"role": "user", "content": "Logprobs raros"}])
+    with respx.mock(assert_all_called=True) as mock:
+        ruta = mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(
+                200, content=cuerpo.encode(), headers={"content-type": "application/json"}
+            )
+        )
+        r1 = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
+        r2 = await client.post("/v1/chat/completions", json=peticion, headers=_headers(clave))
+    for r, cache in ((r1, "miss"), (r2, "hit-exact")):
+        assert r.status_code == 200, r.text
+        assert r.headers["x-inferagate-cache"] == cache
+        logprob = _json_estricto(r.text)["choices"][0]["logprobs"]["content"][0]
+        assert logprob["logprob"] is None
+        assert logprob["top_logprobs"][0] == {"token": "Adiós", "logprob": None, "x": None}
+    assert ruta.call_count == 1  # el segundo vino de la caché
+    with app.state.session_factory() as session:
+        filas = session.query(Usage).order_by(Usage.id).all()
+    assert [f.tokens_in for f in filas] == [7, 7]  # el de caché también se registra
+
+
+async def test_surrogate_suelto_se_reenvia_escapado(app, client, clave):
+    """`\\ud83d` suelto (válido como escape JSON, no como UTF-8) daba 500 al
+    codificar la respuesta; se reenvía con el mismo escape."""
+    cuerpo = json.dumps(chat_response(content="medio emoji \ud83d"))  # ensure_ascii: escape
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(
+                200, content=cuerpo.encode(), headers={"content-type": "application/json"}
+            )
+        )
+        r = await client.post(
+            "/v1/chat/completions",
+            json=_peticion(messages=[{"role": "user", "content": "Surrogate"}]),
+            headers=_headers(clave),
+        )
+    assert r.status_code == 200
+    assert "\\ud83d" in r.text
+    assert json.loads(r.text)["choices"][0]["message"]["content"] == "medio emoji \ud83d"
+
+
+@pytest.mark.parametrize(
+    ("ruta", "peticion"),
+    [
+        ("http://backend-a.test/v1/chat/completions", _peticion()),
+        ("http://backend-emb.test/v1/embeddings", {"model": "embed", "input": "hola"}),
+    ],
+    ids=["chat", "embeddings"],
+)
+async def test_4xx_con_cuerpo_no_utf8_o_nan_se_reenvia(app, client, clave, ruta, peticion):
+    """El 4xx del backend se reenvía tal cual aunque su cuerpo no sea UTF-8
+    (UnicodeDecodeError no es JSONDecodeError: daba 500) o traiga NaN."""
+    endpoint = "/v1/chat/completions" if "chat" in ruta else "/v1/embeddings"
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post(ruta).mock(
+            return_value=Response(
+                403, content=b"Acc\xe8s refus\xe9", headers={"content-type": "text/plain"}
+            )
+        )
+        r = await client.post(endpoint, json=peticion, headers=_headers(clave))
+    assert r.status_code == 403
+    assert _json_estricto(r.text)["error"]["message"].startswith("Acc")
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post(ruta).mock(
+            return_value=Response(
+                400,
+                content=b'{"error":{"message":"param raro","value":NaN}}',
+                headers={"content-type": "application/json"},
+            )
+        )
+        r = await client.post(endpoint, json=peticion, headers=_headers(clave))
+    assert r.status_code == 400
+    assert _json_estricto(r.text) == {"error": {"message": "param raro", "value": None}}
+
+
+async def test_embeddings_con_nan_no_dan_500(app, client, clave):
+    cuerpo = (
+        '{"object":"list","model":"model-emb","usage":{"prompt_tokens":3,"total_tokens":3},'
+        '"data":[{"object":"embedding","index":0,"embedding":[0.5,NaN,-Infinity]}]}'
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-emb.test/v1/embeddings").mock(
+            return_value=Response(
+                200, content=cuerpo.encode(), headers={"content-type": "application/json"}
+            )
+        )
+        r = await client.post(
+            "/v1/embeddings", json={"model": "embed", "input": "hola"}, headers=_headers(clave)
+        )
+    assert r.status_code == 200
+    assert _json_estricto(r.text)["data"][0]["embedding"] == [0.5, None, None]
+
+
+async def test_stream_4xx_con_nan_se_reenvia(app, client, clave):
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(
+                422,
+                content=b'{"error":{"message":"x","value":Infinity}}',
+                headers={"content-type": "application/json"},
+            )
+        )
+        r = await client.post(
+            "/v1/chat/completions", json=_peticion(stream=True), headers=_headers(clave)
+        )
+    assert r.status_code == 422
+    assert _json_estricto(r.text) == {"error": {"message": "x", "value": None}}
