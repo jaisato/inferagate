@@ -32,9 +32,9 @@ from inferagate.api.usage import (
     MAX_TOKENS_REPORTADOS,
     Cotas,
     UsageRecorder,
+    anular_no_finitos,
     estimate_prompt_tokens,
     reported_tokens,
-    sanitize_usage,
 )
 from inferagate.auth.budget import BudgetExceeded, BudgetLedger, Reservation
 from inferagate.auth.middleware import AuthContext
@@ -68,6 +68,33 @@ def _error(
         status_code=status,
         headers=headers,
     )
+
+
+class _RespuestaBackend(JSONResponse):
+    """JSONResponse para un cuerpo que viene de un backend (o de la caché).
+
+    El JSON de un backend no siempre es estricto: un servidor en Python que
+    serializa con ``json.dumps`` por defecto emite ``NaN`` o ``-Infinity`` (p. ej.
+    el ``logprob`` de un token imposible), ``1e400`` llega como ``inf`` al
+    parsear y un escape ``\\ud83d`` suelto da un surrogate que UTF-8 no codifica.
+    ``JSONResponse`` (``allow_nan=False``, UTF-8) lanzaba ValueError: 500 después
+    de haber consumido y facturado el backend, y en una petición cacheable la
+    entrada ya guardada repetía el 500 en cada acierto. Solo en ese caso se
+    anulan los números no finitos, a cualquier nivel (antes solo en ``usage``), y
+    se serializa con escapes ASCII, que dejan el surrogate tal como llegó. El
+    camino normal no recorre ni serializa dos veces la respuesta.
+    """
+
+    def render(self, content: Any) -> bytes:
+        try:
+            return super().render(content)
+        except ValueError:  # incluye UnicodeEncodeError
+            return json.dumps(
+                anular_no_finitos(content),
+                ensure_ascii=True,
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("ascii")
 
 
 def _all_backends_failed(fallos: list[Exception], detalle: str) -> JSONResponse:
@@ -507,7 +534,7 @@ class Gateway:
             latency_ms=0.0,
             cached=True,
         )
-        return JSONResponse(
+        return _RespuestaBackend(
             entrada["response"],
             headers={"X-InferaGate-Cache": f"hit-{origen}"},
         )
@@ -590,11 +617,11 @@ class Gateway:
             if resp.status_code >= 400:  # 4xx (salvo 408/429): del cliente, sin fallback
                 try:
                     cuerpo = resp.json()
-                except json.JSONDecodeError:
+                except ValueError:  # JSONDecodeError y UnicodeDecodeError (no UTF-8)
                     cuerpo = {"error": {"message": resp.text, "type": "upstream_error"}}
-                return JSONResponse(cuerpo, status_code=resp.status_code)
+                return _RespuestaBackend(cuerpo, status_code=resp.status_code)
 
-            data = sanitize_usage(cuerpo_json)
+            data = cuerpo_json
             uso = data.get("usage") if isinstance(data, dict) else None
             # Sin usage reportado se estima (como en streaming): facturar 0
             # dejaba esas peticiones gratis y fuera del presupuesto.
@@ -652,7 +679,7 @@ class Gateway:
                         self.semantic_cache.store, chain[0].model, payload, entrada, ambito
                     )
 
-            return JSONResponse(
+            return _RespuestaBackend(
                 data,
                 headers={
                     "X-InferaGate-Backend": backend.name,
@@ -729,7 +756,7 @@ class Gateway:
                 except json.JSONDecodeError:
                     cuerpo = {"error": {"message": exc.body, "type": "upstream_error"}}
                 self.executor.success(backend, permiso)  # 4xx no es un fallo del backend
-                return JSONResponse(cuerpo, status_code=exc.status_code)
+                return _RespuestaBackend(cuerpo, status_code=exc.status_code)
             except httpx.PoolTimeout:
                 self.executor.release(backend, permiso)
                 return _gateway_overloaded(alias, backend)
@@ -866,11 +893,11 @@ class Gateway:
             if resp.status_code >= 400:
                 try:
                     cuerpo = resp.json()
-                except json.JSONDecodeError:
+                except ValueError:  # JSONDecodeError y UnicodeDecodeError (no UTF-8)
                     cuerpo = {"error": {"message": resp.text, "type": "upstream_error"}}
-                return JSONResponse(cuerpo, status_code=resp.status_code)
+                return _RespuestaBackend(cuerpo, status_code=resp.status_code)
 
-            data = sanitize_usage(cuerpo_json)
+            data = cuerpo_json
             uso = data.get("usage") if isinstance(data, dict) else None
             tokens_in = reported_tokens(uso, "prompt_tokens")
             if tokens_in is None:
@@ -898,7 +925,7 @@ class Gateway:
                 ab_group=ab_group,
                 reservation=reserva,
             )
-            return JSONResponse(data, headers={"X-InferaGate-Backend": backend.name})
+            return _RespuestaBackend(data, headers={"X-InferaGate-Backend": backend.name})
 
         if not intentado:
             return _error(

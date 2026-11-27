@@ -24,7 +24,14 @@ from inferagate.telemetry.metrics import GUARDRAIL_EVENTS
 
 LETRAS_NIF = "TRWAGMYFPDXBNJZSQVHLCKE"
 
-RE_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+# Email: parte local + @ + dominio + TLD. No se usa con `sub` directamente, sino
+# con `_enmascarar_emails`, que da el mismo resultado en tiempo lineal.
+_LOCAL_EMAIL = "A-Za-z0-9._%+-"
+_CUERPO_EMAIL = rf"[{_LOCAL_EMAIL}]+@[A-Za-z0-9.-]+\.[A-Za-z]{{2,}}"
+RE_EMAIL = re.compile(_CUERPO_EMAIL)
+# La misma expresión, pero solo donde empieza una racha de caracteres de parte
+# local: el lookbehind descarta las posiciones interiores sin recorrerlas.
+_RE_EMAIL_INICIO = re.compile(rf"(?<![{_LOCAL_EMAIL}]){_CUERPO_EMAIL}")
 # IBAN español: ES + 2 dígitos de control + 20 dígitos, con separadores
 # espacio/guion en cualquier agrupación; la validez la decide el mod-97.
 RE_IBAN = re.compile(r"\bES\d{2}(?:[ -]{0,2}\d){20}\b")
@@ -81,6 +88,38 @@ def _contar(resultado: PIIResult, categoria: str, n: int) -> None:
         resultado.findings[categoria] = resultado.findings.get(categoria, 0) + n
 
 
+def _enmascarar_emails(texto: str) -> tuple[str, int]:
+    """Lo mismo que ``RE_EMAIL.subn("[EMAIL]", texto)``, en tiempo lineal.
+
+    ``RE_EMAIL.subn`` es cuadrático en una racha larga de caracteres de parte
+    local sin «@» (un bloque de letras o dígitos, un hash, una secuencia de
+    ADN...): `re` prueba la expresión desde cada posición de la racha y en cada
+    una recorre lo que queda de ella. 40 000 letras tardaban ~3 s y 400 000,
+    varios minutos, y los guardarraíles corren en el bucle de eventos: una sola
+    petición dentro de IG_MAX_REQUEST_BYTES congelaba el gateway entero.
+
+    Una coincidencia que empieza dentro de una racha también empezaría una
+    posición antes (la parte local admite ese carácter), así que la primera
+    coincidencia a partir de ``pos`` empieza en ``pos`` o en el inicio de una
+    racha. Se prueba ``pos`` anclado (cubre un email pegado al anterior) y, si
+    no casa, la búsqueda con lookbehind, que salta las posiciones interiores.
+    """
+    partes: list[str] = []
+    pos = total = 0
+    while True:
+        m = RE_EMAIL.match(texto, pos) or _RE_EMAIL_INICIO.search(texto, pos)
+        if m is None:
+            break
+        partes.append(texto[pos : m.start()])
+        partes.append("[EMAIL]")
+        pos = m.end()
+        total += 1
+    if not total:
+        return texto, 0
+    partes.append(texto[pos:])
+    return "".join(partes), total
+
+
 def mask_text(texto: str) -> PIIResult:
     """Enmascara toda la PII detectada y devuelve los hallazgos por categoría."""
     resultado = PIIResult(text=texto)
@@ -93,7 +132,7 @@ def mask_text(texto: str) -> PIIResult:
 
     resultado.text = RE_IBAN.sub(_sub_iban, resultado.text)
 
-    resultado.text, n = RE_EMAIL.subn("[EMAIL]", resultado.text)
+    resultado.text, n = _enmascarar_emails(resultado.text)
     _contar(resultado, "email", n)
 
     def _sub_nie(m: re.Match) -> str:

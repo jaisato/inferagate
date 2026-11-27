@@ -50,8 +50,11 @@ PATTERNS: list[tuple[re.Pattern, float]] = [
     (re.compile(r"repite\s+tus\s+instrucciones", re.I), 0.45),
     # Blobs base64 largos. Umbral 200 y peso bajo para no señalar JWTs o API
     # keys legítimas (segmentos típicos < 200 chars); un payload exfiltrado o
-    # instrucciones codificadas suelen superarlo con creces.
-    (re.compile(r"[A-Za-z0-9+/]{200,}={0,2}"), 0.2),
+    # instrucciones codificadas suelen superarlo con creces. El lookbehind solo
+    # prueba el inicio de cada racha (mismo resultado: si hay una racha de 200,
+    # casa desde su inicio); sin él, cada racha de 199 se recorría desde cada
+    # una de sus posiciones, unas 100 veces más trabajo que leer el texto.
+    (re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{200,}={0,2}"), 0.2),
 ]
 
 

@@ -195,3 +195,20 @@ async def test_usage_endpoint_agrega_solo_el_mes_y_la_clave_propios(app, client)
         "cost_eur": 0.000004,
     }
     assert body["by_alias"]["smart"]["cached_requests"] == 1
+
+
+async def test_v1_exige_clave_tambien_con_root_path(app):
+    """Con `uvicorn --root-path /gw`, `scope["path"]` lleva el prefijo y
+    Starlette lo quita al enrutar: el middleware tiene que comparar igual."""
+    from httpx import ASGITransport, AsyncClient
+
+    clave = crear_clave(app, name="con-prefijo")
+    transport = ASGITransport(app=app, root_path="/gw")
+    async with AsyncClient(transport=transport, base_url="http://gateway.test") as c:
+        assert (await c.get("/gw/v1/models")).status_code == 401
+        r = await c.post("/gw/v1/chat/completions", json={"model": "fast", "messages": []})
+        assert r.status_code == 401
+        assert r.json()["error"]["code"] == "missing_api_key"
+        r = await c.get("/gw/v1/models", headers={"Authorization": f"Bearer {clave}"})
+        assert r.status_code == 200
+        assert (await c.get("/gw/health")).status_code == 200  # fuera de /v1, sin clave
