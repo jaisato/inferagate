@@ -1,5 +1,7 @@
 """Enmascarado PII con casos reales españoles y modos por clave."""
 
+import json
+
 import pytest
 
 from inferagate.guardrails import GuardrailBlocked
@@ -95,3 +97,100 @@ async def test_clave_con_pii_block_recibe_400(app, client):
     )
     assert r.status_code == 400
     assert r.json()["error"]["code"] == "guardrail_pii"
+
+
+def _llamada(argumentos: str) -> dict:
+    return {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "send_email", "arguments": argumentos},
+    }
+
+
+def test_mask_enmascara_los_argumentos_de_las_tool_calls():
+    """Los argumentos de una tool call viajan al backend como el contenido.
+
+    Sin mirarlos, el destinatario y el teléfono de un `send_email` del
+    historial llegaban en claro al proveedor aunque la clave estuviera en mask.
+    """
+    argumentos = json.dumps({"to": "ana.perez@example.com", "tel": 612345678, "n": 3})
+    msgs = [
+        {"role": "user", "content": "Avisa a Ana"},
+        {"role": "assistant", "content": None, "tool_calls": [_llamada(argumentos)]},
+    ]
+    salida, hallazgos = apply_pii(msgs, "mask")
+    assert hallazgos == 2
+    enviados = salida[1]["tool_calls"][0]["function"]["arguments"]
+    # Sigue siendo JSON válido: el número-teléfono pasa a cadena con su marcador.
+    assert json.loads(enviados) == {"to": "[EMAIL]", "tel": "[TELEFONO]", "n": 3}
+    assert salida[1]["tool_calls"][0]["id"] == "call_1"
+    assert salida[1]["content"] is None
+    # El original no se muta.
+    assert msgs[1]["tool_calls"][0]["function"]["arguments"] == argumentos
+
+
+def test_mask_argumentos_que_no_son_json_se_enmascaran_como_texto():
+    msgs = [{"role": "assistant", "tool_calls": [_llamada('{"to": "ana@example.com"')]}]
+    salida, hallazgos = apply_pii(msgs, "mask")
+    assert hallazgos == 1
+    assert salida[0]["tool_calls"][0]["function"]["arguments"] == '{"to": "[EMAIL]"'
+
+
+def test_mask_function_call_antiguo():
+    msgs = [
+        {
+            "role": "assistant",
+            "function_call": {"name": "f", "arguments": json.dumps({"dni": "12345678Z"})},
+        }
+    ]
+    salida, hallazgos = apply_pii(msgs, "mask")
+    assert hallazgos == 1
+    assert json.loads(salida[0]["function_call"]["arguments"]) == {"dni": "[DNI]"}
+
+
+def test_tool_calls_sin_pii_no_se_reescriben():
+    argumentos = '{"ciudad":  "Valencia"}'  # formato original intacto
+    msgs = [{"role": "assistant", "tool_calls": [_llamada(argumentos)]}]
+    salida, hallazgos = apply_pii(msgs, "mask")
+    assert hallazgos == 0
+    assert salida is msgs
+
+
+def test_block_salta_con_pii_solo_en_las_tool_calls():
+    argumentos = json.dumps({"iban": "ES9121000418450200051332"})
+    msgs = [{"role": "assistant", "tool_calls": [_llamada(argumentos)]}]
+    with pytest.raises(GuardrailBlocked):
+        apply_pii(msgs, "block")
+
+
+async def test_el_backend_recibe_las_tool_calls_enmascaradas(app, client):
+    import respx
+    from httpx import Response
+
+    from tests.conftest import chat_response
+
+    clave = crear_clave(app, name="agente", pii_mode="mask")
+    payload = {
+        "model": "fast",
+        "messages": [
+            {"role": "user", "content": "Escribe a Ana"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [_llamada(json.dumps({"to": "ana@example.com"}))],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "enviado"},
+        ],
+    }
+    with respx.mock(assert_all_called=True) as mock:
+        ruta = mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=chat_response())
+        )
+        r = await client.post(
+            "/v1/chat/completions", json=payload, headers={"Authorization": f"Bearer {clave}"}
+        )
+    assert r.status_code == 200
+    enviado = ruta.calls.last.request.content.decode()
+    assert "ana@example.com" not in enviado
+    llamada = json.loads(enviado)["messages"][1]["tool_calls"][0]
+    assert json.loads(llamada["function"]["arguments"]) == {"to": "[EMAIL]"}

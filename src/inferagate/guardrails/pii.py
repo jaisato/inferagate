@@ -6,7 +6,10 @@ mod-97). Modos por API key: off (no hacer nada) | mask (sustituir por
 marcadores) | block (rechazar).
 
 Se procesa tanto el contenido `str` como el multimodal (lista de partes): las
-partes de texto se enmascaran y el resto (imágenes, etc.) pasa intacto.
+partes de texto se enmascaran y el resto (imágenes, etc.) pasa intacto. También
+los argumentos de las llamadas a herramientas de los mensajes del asistente
+(`tool_calls[].function.arguments` y el antiguo `function_call.arguments`), que
+viajan al backend igual que el contenido.
 
 El orden de aplicación importa: IBAN → email → DNI/NIE → teléfono, para que las
 secuencias de dígitos de un IBAN ya enmascarado no disparen la regla de
@@ -15,6 +18,7 @@ teléfono.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -183,6 +187,80 @@ def _mask_content(contenido: Any) -> tuple[Any, int]:
     return contenido, 0
 
 
+def _mask_json(valor: Any) -> tuple[Any, int]:
+    """Enmascara los valores de un JSON ya parseado (no sus claves).
+
+    Un número que es PII (un teléfono escrito sin comillas) se sustituye por su
+    marcador como cadena: dejarlo tal cual lo enviaría en claro y enmascarar el
+    texto crudo produciría ``{"tel": [TELEFONO]}``, JSON inválido.
+    """
+    if isinstance(valor, str):
+        res = mask_text(valor)
+        return (res.text if res.total else valor), res.total
+    if isinstance(valor, int) and not isinstance(valor, bool):
+        res = mask_text(str(valor))
+        return (res.text if res.total else valor), res.total
+    if isinstance(valor, list):
+        total = 0
+        elementos: list[Any] = []
+        for elemento in valor:
+            nuevo, n = _mask_json(elemento)
+            elementos.append(nuevo)
+            total += n
+        return (elementos if total else valor), total
+    if isinstance(valor, dict):
+        total = 0
+        campos: dict[str, Any] = {}
+        for clave, elemento in valor.items():
+            nuevo, n = _mask_json(elemento)
+            campos[clave] = nuevo
+            total += n
+        return (campos if total else valor), total
+    return valor, 0
+
+
+def _mask_arguments(argumentos: str) -> tuple[str, int]:
+    """Argumentos de una llamada a herramienta (JSON en texto) sin PII.
+
+    Se enmascaran los valores del JSON y se vuelve a serializar solo si había
+    algo; si no es JSON (argumentos parciales, un modelo que no lo respeta) o
+    anida más de lo que el parser admite, se enmascara como texto.
+    """
+    try:
+        datos = json.loads(argumentos)
+        enmascarado, total = _mask_json(datos)
+    except (ValueError, RecursionError):
+        res = mask_text(argumentos)
+        return (res.text if res.total else argumentos), res.total
+    if not total:
+        return argumentos, 0
+    return json.dumps(enmascarado, ensure_ascii=False), total
+
+
+def _mask_function(funcion: Any) -> tuple[Any, int]:
+    """``{"name": ..., "arguments": "<json>"}`` con los argumentos enmascarados."""
+    if not isinstance(funcion, dict) or not isinstance(funcion.get("arguments"), str):
+        return funcion, 0
+    argumentos, total = _mask_arguments(funcion["arguments"])
+    return ({**funcion, "arguments": argumentos} if total else funcion), total
+
+
+def _mask_tool_calls(llamadas: Any) -> tuple[Any, int]:
+    """``tool_calls`` de un mensaje del asistente con los argumentos enmascarados."""
+    if not isinstance(llamadas, list):
+        return llamadas, 0
+    total = 0
+    salida: list[Any] = []
+    for llamada in llamadas:
+        if isinstance(llamada, dict):
+            funcion, n = _mask_function(llamada.get("function"))
+            if n:
+                llamada = {**llamada, "function": funcion}
+                total += n
+        salida.append(llamada)
+    return (salida if total else llamadas), total
+
+
 def apply_pii(messages: list[dict[str, Any]], mode: str) -> tuple[list[dict[str, Any]], int]:
     """Aplica la política PII a los mensajes entrantes.
 
@@ -199,8 +277,20 @@ def apply_pii(messages: list[dict[str, Any]], mode: str) -> tuple[list[dict[str,
     salida: list[dict[str, Any]] = []
     for msg in messages:
         contenido, hallazgos = _mask_content(msg.get("content"))
-        total += hallazgos
-        salida.append({**msg, "content": contenido} if hallazgos else msg)
+        if hallazgos:
+            msg = {**msg, "content": contenido}
+        # Los argumentos de las llamadas a herramientas también llegan al
+        # backend: sin mirarlos, el email o el teléfono de un
+        # `send_email(to=...)` del historial pasaban en claro en modo mask y
+        # no disparaban el bloqueo en modo block.
+        llamadas, en_llamadas = _mask_tool_calls(msg.get("tool_calls"))
+        if en_llamadas:
+            msg = {**msg, "tool_calls": llamadas}
+        funcion, en_funcion = _mask_function(msg.get("function_call"))
+        if en_funcion:
+            msg = {**msg, "function_call": funcion}
+        total += hallazgos + en_llamadas + en_funcion
+        salida.append(msg)
 
     if total == 0:
         return messages, 0
