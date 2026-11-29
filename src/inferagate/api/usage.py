@@ -23,6 +23,8 @@ from inferagate.telemetry import metrics
 
 # Ninguna petición real se acerca a mil millones de tokens: por encima, el
 # valor se trata como basura del backend (y no desborda coste ni métricas).
+# Es también el techo de toda estimación que acaba en la tabla `usage`: sus
+# columnas de tokens son INTEGER, de 32 bits en PostgreSQL (máximo 2_147_483_647).
 MAX_TOKENS_REPORTADOS = 1_000_000_000
 
 
@@ -299,7 +301,10 @@ def estimate_prompt_tokens(
     texto, fijos = _prompt(mensajes, payload, cotas)
     n = sum(1 for m in mensajes or [] if isinstance(m, dict))
     contenido = estimador(texto, model) if texto else 0
-    return contenido + fijos + n * TOKENS_POR_MENSAJE + TOKENS_CEBADO_RESPUESTA
+    total = contenido + fijos + n * TOKENS_POR_MENSAJE + TOKENS_CEBADO_RESPUESTA
+    # Acotada como lo reportado: miles de partes `file` por referencia (8000
+    # tokens cada una) dentro de IG_MAX_REQUEST_BYTES pasaban de 2**31.
+    return min(total, MAX_TOKENS_REPORTADOS)
 
 
 def _razonamiento_texto(fuente: dict[str, Any]) -> list[str]:

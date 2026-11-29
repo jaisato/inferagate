@@ -299,3 +299,44 @@ async def test_streaming_limite_inyectado_usa_el_parametro_configurado(
     reenviado = json.loads(ruta.calls.last.request.content)
     assert reenviado["max_completion_tokens"] == app.state.gateway.settings.budget_estimate_max_tokens
     assert "max_tokens" not in reenviado
+
+
+async def test_salida_reservada_enorme_cabe_en_la_columna_de_usage(app, client):
+    """`max_tokens` × `n` sin tope llegaba a 10**18 tokens de salida reservada.
+
+    Sin usage del backend (streaming sin `include_usage`, lo normal con Ollama) la
+    salida se liquida a la reservada y va a la fila de `usage`, cuyas columnas son
+    INTEGER: en PostgreSQL (el compose) la inserción fallaba fuera de rango y la
+    fila se perdía. Con la clave sin límite (o un modelo a 0 €) la reserva cabía.
+    """
+    from inferagate.api.usage import MAX_TOKENS_REPORTADOS
+
+    clave = crear_clave(app, name="sin-limite", budget=0.0)  # <= 0: sin límite
+    cuerpo = _chunk({"role": "assistant", "content": "Hola"}) + b"data: [DONE]\n\n"
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(
+                200, content=cuerpo, headers={"content-type": "text/event-stream"}
+            )
+        )
+        r = await client.post(
+            "/v1/chat/completions",
+            json=_peticion(max_tokens=10**9, n=5, modalities=["text", "audio"]),
+            headers={"Authorization": f"Bearer {clave}"},
+        )
+    assert r.status_code == 200
+    with app.state.session_factory() as session:
+        fila = session.query(Usage).order_by(Usage.id.desc()).first()
+    assert fila.tokens_out == MAX_TOKENS_REPORTADOS
+    assert fila.tokens_out <= 2**31 - 1
+
+
+def test_entrada_estimada_acotada_con_miles_de_ficheros_por_referencia():
+    """Cada parte `file` por referencia cuenta la cota (8000): 300 000 partes, que
+    caben de sobra en IG_MAX_REQUEST_BYTES, daban 2 400 millones de tokens."""
+    from inferagate.api.usage import MAX_TOKENS_REPORTADOS, estimate_prompt_tokens
+
+    partes = [{"type": "file", "file": {"file_id": "file-x"}}] * 300_000
+    mensajes = [{"role": "user", "content": partes}]
+    estimados = estimate_prompt_tokens(mensajes, {}, "model-a", lambda texto, modelo: len(texto))
+    assert estimados == MAX_TOKENS_REPORTADOS
