@@ -399,3 +399,78 @@ async def test_el_backend_recibe_los_argumentos_tal_cual_salvo_la_pii(app, clien
     assert llamada["function"]["arguments"] == (
         '{ "to": "[EMAIL]", "amount": 1234567890.123456789, "big": 1e400 }'
     )
+
+
+@pytest.mark.parametrize(
+    ("literal", "es_telefono"),
+    [
+        # Nueve cifras que empiezan por 6-9.
+        ("612345678", True),
+        # El mismo numero con decimales a cero: lo que deja pandas en una columna con huecos.
+        ("612345678.0", True),
+        ("612345678.000", True),
+        # Tambien vale exactamente 612345678: la notacion no cambia el numero (asi exporta
+        # Excel los numeros largos).
+        ("6.12345678e8", True),
+        ("612345678e0", True),
+        ("6123456780e-1", True),
+        # Un importe, no un entero: pasado por float se redondeaba a 612345678.0.
+        ("612345678.00000001", False),
+        ("612345678.5", False),
+        # Con signo es una cantidad: en un numero el guion no es puntuacion, como en un texto.
+        ("-612345678", False),
+        # Las nueve cifras dentro de un entero mas largo no son un telefono.
+        ("123456789012345678901612345678", False),
+        # No es JSON valido (cero a la izquierda): se mira como texto, y diez cifras que
+        # empiezan por 0 tampoco son un telefono.
+        ("0612345678", False),
+        # Enteros que no se pueden ni escribir enteros: ni se expanden ni rompen.
+        ("1e5000", False),
+        ("1e99999999999999999999999", False),
+    ],
+)
+def test_frontera_de_un_numero_que_es_un_telefono(literal, es_telefono):
+    """Un numero es un telefono si vale EXACTAMENTE un entero no negativo que lo sea.
+
+    Se decide sobre el literal, sin pasar por float, y `mask` y `block` deciden lo mismo:
+    un importe como 612345678.00000001 se enmascaraba y, en block, rechazaba una peticion
+    sin datos personales.
+    """
+    msgs = [{"role": "assistant", "tool_calls": [_llamada('{"x": ' + literal + "}")]}]
+    if es_telefono:
+        salida, hallazgos = apply_pii(msgs, "mask")
+        assert hallazgos == 1
+        assert salida[0]["tool_calls"][0]["function"]["arguments"] == '{"x": "[TELEFONO]"}'
+        with pytest.raises(GuardrailBlocked):
+            apply_pii(msgs, "block")
+    else:
+        assert apply_pii(msgs, "mask") == (msgs, 0)
+        assert apply_pii(msgs, "block") == (msgs, 0)
+
+
+async def test_block_no_rechaza_un_importe_que_parece_un_telefono(app, client):
+    import respx
+    from httpx import Response
+
+    from tests.conftest import chat_response
+
+    clave = crear_clave(app, name="agente-importe", pii_mode="block")
+    argumentos = '{"amount":612345678.00000001}'
+    payload = {
+        "model": "fast",
+        "messages": [
+            {"role": "user", "content": "Paga la factura"},
+            {"role": "assistant", "content": None, "tool_calls": [_llamada(argumentos)]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "hecho"},
+        ],
+    }
+    with respx.mock(assert_all_called=True) as mock:
+        ruta = mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=chat_response())
+        )
+        r = await client.post(
+            "/v1/chat/completions", json=payload, headers={"Authorization": f"Bearer {clave}"}
+        )
+    assert r.status_code == 200
+    llamada = json.loads(ruta.calls.last.request.content)["messages"][1]["tool_calls"][0]
+    assert llamada["function"]["arguments"] == argumentos

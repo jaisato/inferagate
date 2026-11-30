@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from inferagate.guardrails import GuardrailBlocked
@@ -193,6 +194,35 @@ def _mask_content(contenido: Any) -> tuple[Any, int]:
 _RE_TOKEN_JSON = re.compile(r'"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?')
 
 
+# Un entero con más cifras no es un dato personal (un IBAN tiene 24 caracteres) y
+# no se escribe entero: ``1e999999999`` reservaría gigas.
+_MAX_CIFRAS_ENTERO = 40
+
+
+def _cifras_si_entero(token: str) -> str | None:
+    """Las cifras de un número JSON si vale exactamente un entero no negativo.
+
+    Se decide sobre el literal, con aritmética decimal exacta: pasado por float,
+    ``612345678.00000001`` se redondeaba a ``612345678.0`` y un importe se tomaba
+    por un teléfono (enmascarado en mask; en block, una petición rechazada sin
+    llevar datos personales).
+
+    ``612345678``, ``612345678.0`` (lo que deja pandas), ``6.12345678e8`` y
+    ``612345678e0`` valen lo mismo: la notación no cambia el número. Con
+    decimales distintos de cero no es un entero, y con signo es una cantidad: en
+    un número el guion no es puntuación, como sí puede serlo en un texto.
+    """
+    try:
+        exacto = Decimal(token)
+    except InvalidOperation:  # un exponente que Decimal no representa
+        return None
+    if exacto.is_signed() or exacto.adjusted() >= _MAX_CIFRAS_ENTERO:
+        return None
+    if exacto != exacto.to_integral_value():
+        return None
+    return str(int(exacto))
+
+
 def _codificable(texto: str) -> bool:
     """False si lleva algo que UTF-8 no codifica: un surrogate suelto."""
     try:
@@ -226,9 +256,9 @@ def _mask_tokens(texto: str) -> tuple[str, int]:
     - Una cadena con PII, sea valor o clave (en un mapa como
       ``{"ana@example.com": "admin"}`` el dato va en la clave), se decodifica, se
       enmascara y se vuelve a escribir entera.
-    - Un número que es PII (un teléfono sin comillas; también ``612345678.0``, lo
-      que deja pandas) pasa a ser su marcador como cadena: enmascarar el texto
-      crudo daría ``{"tel": [TELEFONO]}``, JSON inválido.
+    - Un número que es PII (un teléfono sin comillas; ver ``_cifras_si_entero``)
+      pasa a ser su marcador como cadena: enmascarar el texto crudo daría
+      ``{"tel": [TELEFONO]}``, JSON inválido.
     - Una cadena que no se puede codificar (un surrogate suelto que llegó ya
       decodificado) se reescribe con su escape, para que lo enmascarado se pueda
       reenviar.
@@ -238,13 +268,15 @@ def _mask_tokens(texto: str) -> tuple[str, int]:
     def _sub(m: re.Match[str]) -> str:
         nonlocal total
         token = m.group(0)
-        # Sin escapes, la cadena es el token sin sus comillas: ahorra un parseo por token.
-        valor = token[1:-1] if token[0] == '"' and "\\" not in token else json.loads(token)
-        if isinstance(valor, float):
-            if not valor.is_integer():  # también inf: 1e400
-                return token
-            valor = int(valor)
-        res = mask_text(str(valor))
+        valor: str | None
+        if token[0] == '"':
+            # Sin escapes, la cadena es el token sin sus comillas: ahorra un parseo por token.
+            valor = token[1:-1] if "\\" not in token else json.loads(token)
+        else:
+            valor = _cifras_si_entero(token)
+        if valor is None:
+            return token
+        res = mask_text(valor)
         if not res.total and (token.isascii() or _codificable(token)):
             return token
         total += res.total
@@ -274,7 +306,8 @@ def _mask_function(funcion: Any) -> tuple[Any, int]:
     texto y backends que lo aceptan: se mira igual y sigue siendo un objeto, con
     lo que no es PII tal como se habría reenviado sin enmascarar. Solo si lleva
     un surrogate suelto, que como objeto no se puede reenviar, sale como el JSON
-    en texto ya escapado.
+    en texto ya escapado. Sus números ya pasaron por float al parsear el cuerpo:
+    aquí ``612345678.00000001`` llega como ``612345678.0``.
     """
     if not isinstance(funcion, dict):
         return funcion, 0
