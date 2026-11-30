@@ -304,7 +304,15 @@ def estimate_embedding_tokens(
     La entrada puede venir ya tokenizada (lista de IDs o lista de listas de
     IDs): entonces se cuentan los IDs; tokenizar su texto decimal
     («1234, 5678») no tiene relación con los tokens reales.
+
+    Acotada a ``MAX_TOKENS_REPORTADOS``, como las estimaciones del chat: va a la
+    misma columna INTEGER de ``usage``, y con IG_MAX_REQUEST_BYTES subido y una
+    razón de 0.1 caracteres por token la heurística pasa de 2**31.
     """
+    return min(_tokens_embedding(entrada, model, estimador), MAX_TOKENS_REPORTADOS)
+
+
+def _tokens_embedding(entrada: Any, model: str, estimador: Callable[[str, str], int]) -> int:
     if _ids_de_tokens(entrada) and entrada:
         return len(entrada)
     elementos = entrada if isinstance(entrada, list) else [entrada]

@@ -340,3 +340,17 @@ def test_entrada_estimada_acotada_con_miles_de_ficheros_por_referencia():
     mensajes = [{"role": "user", "content": partes}]
     estimados = estimate_prompt_tokens(mensajes, {}, "model-a", lambda texto, modelo: len(texto))
     assert estimados == MAX_TOKENS_REPORTADOS
+
+
+def test_entrada_estimada_de_embeddings_acotada():
+    """La de /v1/embeddings va a la misma columna INTEGER y no tenía tope: con
+    IG_MAX_REQUEST_BYTES subido y 0.1 caracteres por token pasaba de 2**31."""
+    from inferagate.api.openai_compat import estimate_embedding_tokens
+    from inferagate.api.usage import MAX_TOKENS_REPORTADOS
+
+    def enorme(texto, modelo):
+        return 3_000_000_000
+
+    assert estimate_embedding_tokens("hola", "model-a", enorme) == MAX_TOKENS_REPORTADOS
+    assert estimate_embedding_tokens(["hola", [1, 2]], "model-a", enorme) == MAX_TOKENS_REPORTADOS
+    assert estimate_embedding_tokens([1, 2, 3], "model-a", enorme) == 3
