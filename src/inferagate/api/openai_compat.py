@@ -304,7 +304,15 @@ def estimate_embedding_tokens(
     La entrada puede venir ya tokenizada (lista de IDs o lista de listas de
     IDs): entonces se cuentan los IDs; tokenizar su texto decimal
     («1234, 5678») no tiene relación con los tokens reales.
+
+    Acotada a ``MAX_TOKENS_REPORTADOS``, como las estimaciones del chat: va a la
+    misma columna INTEGER de ``usage``, y con IG_MAX_REQUEST_BYTES subido y una
+    razón de 0.1 caracteres por token la heurística pasa de 2**31.
     """
+    return min(_tokens_embedding(entrada, model, estimador), MAX_TOKENS_REPORTADOS)
+
+
+def _tokens_embedding(entrada: Any, model: str, estimador: Callable[[str, str], int]) -> int:
     if _ids_de_tokens(entrada) and entrada:
         return len(entrada)
     elementos = entrada if isinstance(entrada, list) else [entrada]
@@ -428,6 +436,13 @@ class Gateway:
         Así la liquidación nunca supera la reserva. Si el backend sí reporta
         usage, se factura lo reportado (autoritativo), que solo puede superar la
         reserva si el backend ignora el límite.
+
+        El producto se acota a ``MAX_TOKENS_REPORTADOS``, como cada factor: sin
+        tope, ``max_tokens`` y ``n`` enormes daban hasta 10**18 tokens. Con un
+        modelo a 0 € (los locales, el precio por defecto) la reserva cabía, y si
+        el backend no reportaba usage (streaming sin ``include_usage``) esa
+        salida iba a la fila de ``usage``, cuyas columnas son INTEGER: en
+        PostgreSQL la inserción fallaba (fuera de rango) y la fila se perdía.
         """
         limite = payload.get("max_completion_tokens")
         if limite is None:
@@ -435,7 +450,7 @@ class Gateway:
         por_eleccion = _entero(limite, self.settings.budget_estimate_max_tokens)
         if _pide_audio(payload):
             por_eleccion += self.settings.budget_estimate_audio_tokens
-        return por_eleccion * _entero(payload.get("n"), 1)
+        return min(por_eleccion * _entero(payload.get("n"), 1), MAX_TOKENS_REPORTADOS)
 
     def _payload_backend(
         self, payload: dict[str, Any], backend: BackendConfig
