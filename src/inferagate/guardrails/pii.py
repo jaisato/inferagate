@@ -188,18 +188,27 @@ def _mask_content(contenido: Any) -> tuple[Any, int]:
     return contenido, 0
 
 
-# Un token JSON con los espacios que lleva delante: cadena (1), número (2),
-# literal (3) o estructura (4). Es la gramática de ``json.loads`` (con NaN e
-# Infinity, que también escribe ``json.dumps``), pero aquí nada se convierte ni
-# se recorre en profundidad: ningún límite del parser decide si es JSON.
+# Un token JSON con los espacios que lleva delante: la comilla que abre una
+# cadena (1), un número (2), un literal (3) o estructura (4). Es la gramática de
+# ``json.loads`` (con NaN e Infinity, que también escribe ``json.dumps``), pero
+# aquí nada se convierte ni se recorre en profundidad: ningún límite del parser
+# decide si es JSON.
+#
+# La expresión solo reconoce lo corto y acotado. El cuerpo de las cadenas lo
+# recorre el escáner de ``json`` (``raw_decode`` desde la comilla: el mismo
+# ``scanstring`` en C de ``json.loads``, lineal en tiempo y memoria): con una
+# alternativa repetida por carácter, ``re`` guarda estado de retroceso por cada
+# uno, y una sola cadena de 4 millones de caracteres reservaba más de 500 MiB.
 _RE_TOKEN_JSON = re.compile(
     r"[ \t\n\r]*(?:"
-    r'("(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*")'
+    r'(")'
     r"|(-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
     r"|(true|false|null|NaN|-?Infinity)"
     r"|([\[\]{}:,])"
     r")"
 )
+_RE_ESPACIOS_JSON = re.compile(r"[ \t\n\r]*")
+_CADENA_JSON = json.JSONDecoder().raw_decode  # sobre una comilla: (cadena, dónde acaba)
 _ABRE_OBJETO, _ABRE_LISTA = ord("{"), ord("[")
 
 
@@ -234,6 +243,8 @@ def _cifras_si_entero(token: str) -> str | None:
 
 def _codificable(texto: str) -> bool:
     """False si lleva algo que UTF-8 no codifica: un surrogate suelto."""
+    if texto.isascii():
+        return True
     try:
         texto.encode()
     except UnicodeEncodeError:
@@ -284,29 +295,34 @@ def _mask_tokens(texto: str) -> tuple[str, int] | None:
     espera = "v"
     while (m := _RE_TOKEN_JSON.match(texto, pos)) is not None:
         pos = m.end()
-        cadena, numero, literal, signo = m.groups()
+        comilla, numero, literal, signo = m.groups()
         if signo is None:
-            if cadena is not None and espera in "kK":
+            if comilla is not None and espera in "kK":
                 espera = ":"
             elif espera in "vV":
                 espera = "," if pila else "$"
             else:
                 return None
-            token = cadena or numero
-            if token is None:  # true, false, null...
-                continue
             valor: str | None
-            if cadena is None:
-                valor = _cifras_si_entero(token)
-            else:
-                # Sin escapes, la cadena es el token sin sus comillas: ahorra un parseo.
-                valor = token[1:-1] if "\\" not in token else json.loads(token)
+            if comilla is not None:
+                inicio = pos - 1
+                try:
+                    valor, pos = _CADENA_JSON(texto, inicio)
+                except json.JSONDecodeError:  # sin cerrar, un escape que no existe...
+                    return None
+            elif numero is not None:
+                inicio = pos - len(numero)
+                valor = _cifras_si_entero(numero)
+            else:  # true, false, null...
+                continue
             if valor is None:
                 continue
             res = mask_text(valor)
-            if res.total or not (token.isascii() or _codificable(token)):
+            # Sin PII el token no se toca, salvo que lleve un surrogate suelto literal,
+            # que no se podría reenviar (si venía escapado, escapado se queda).
+            if res.total or not (_codificable(valor) or _codificable(texto[inicio:pos])):
                 total += res.total
-                partes += (texto[copiado : pos - len(token)], _json_texto(res.text))
+                partes += (texto[copiado:inicio], _json_texto(res.text))
                 copiado = pos
         elif signo in "{[":
             if espera not in "vV":
@@ -327,7 +343,7 @@ def _mask_tokens(texto: str) -> tuple[str, int] | None:
             if espera != ",":
                 return None
             espera = "k" if pila[-1] == _ABRE_OBJETO else "v"
-    if espera != "$" or texto[pos:].strip(" \t\n\r"):
+    if espera != "$" or _RE_ESPACIOS_JSON.fullmatch(texto, pos) is None:
         return None
     if not partes:
         return texto, 0

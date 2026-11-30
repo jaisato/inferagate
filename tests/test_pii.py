@@ -622,3 +622,28 @@ def test_solo_lo_que_no_es_json_se_enmascara_como_texto(argumentos):
     assert enviados == argumentos.replace("612345678", "[TELEFONO]")
     with pytest.raises(GuardrailBlocked):
         apply_pii(msgs, "block")
+
+
+@pytest.mark.parametrize("relleno", ["x", "ñ", "ab\\n"])
+def test_una_cadena_de_millones_de_caracteres_no_dispara_la_memoria(relleno):
+    """Las cadenas las recorre `scanstring`, en memoria lineal, no una expresion regular.
+
+    Con la alternancia repetida de `re`, el motor guardaba estado de retroceso por
+    caracter: una sola cadena de 4 millones de caracteres (cabe de sobra en una peticion)
+    reservaba mas de 500 MiB y paraba el bucle de eventos. El tope es holgado (la
+    entrada son 4 MiB) y no depende del reloj.
+    """
+    import tracemalloc
+
+    argumentos = '{"nota": "' + relleno * (4_000_000 // len(relleno)) + '", "to": "ana@example.com"}'
+    msgs = [{"role": "assistant", "tool_calls": [_llamada(argumentos)]}]
+    tracemalloc.start()
+    try:
+        salida, hallazgos = apply_pii(msgs, "mask")
+        pico = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert hallazgos == 1
+    enviados = salida[0]["tool_calls"][0]["function"]["arguments"]
+    assert enviados == argumentos.replace('"ana@example.com"', '"[EMAIL]"')
+    assert pico < 64 * 2**20, f"{pico / 2**20:.0f} MiB"
