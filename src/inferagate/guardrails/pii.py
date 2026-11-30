@@ -187,45 +187,19 @@ def _mask_content(contenido: Any) -> tuple[Any, int]:
     return contenido, 0
 
 
-def _mask_json(valor: Any) -> tuple[Any, int]:
-    """Enmascara un JSON ya parseado: sus valores y las claves de sus objetos.
+# Cadenas y números de un JSON válido, en el orden en que aparecen. Fuera de las
+# cadenas solo quedan estructura, espacios y true/false/null, así que reconocer
+# antes las cadenas basta para no tomar sus dígitos por números.
+_RE_TOKEN_JSON = re.compile(r'"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?')
 
-    Un número que es PII (un teléfono escrito sin comillas) se sustituye por su
-    marcador como cadena: dejarlo tal cual lo enviaría en claro y enmascarar el
-    texto crudo produciría ``{"tel": [TELEFONO]}``, JSON inválido. ``612345678.0``
-    (el mismo teléfono tras pasar por pandas) cuenta como el entero.
 
-    Las claves también son datos cuando el objeto es un mapa
-    (``{"ana@example.com": "admin"}``): sin mirarlas pasaban en claro y no
-    disparaban el bloqueo. Dos claves que quedan con el mismo marcador se funden
-    en una.
-    """
-    if isinstance(valor, str):
-        res = mask_text(valor)
-        return (res.text if res.total else valor), res.total
-    if isinstance(valor, bool):
-        return valor, 0
-    if isinstance(valor, int) or (isinstance(valor, float) and valor.is_integer()):
-        res = mask_text(str(int(valor)))
-        return (res.text if res.total else valor), res.total
-    if isinstance(valor, list):
-        total = 0
-        elementos: list[Any] = []
-        for elemento in valor:
-            nuevo, n = _mask_json(elemento)
-            elementos.append(nuevo)
-            total += n
-        return (elementos if total else valor), total
-    if isinstance(valor, dict):
-        total = 0
-        campos: dict[str, Any] = {}
-        for clave, elemento in valor.items():
-            clave_nueva, en_clave = _mask_json(clave)
-            nuevo, n = _mask_json(elemento)
-            campos[clave_nueva] = nuevo
-            total += en_clave + n
-        return (campos if total else valor), total
-    return valor, 0
+def _codificable(texto: str) -> bool:
+    """False si lleva algo que UTF-8 no codifica: un surrogate suelto."""
+    try:
+        texto.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _json_texto(valor: Any) -> str:
@@ -238,46 +212,82 @@ def _json_texto(valor: Any) -> str:
     ``_RespuestaBackend`` con las respuestas).
     """
     texto = json.dumps(valor, ensure_ascii=False)
-    try:
-        texto.encode()
-    except UnicodeEncodeError:
-        return json.dumps(valor)
-    return texto
+    return texto if _codificable(texto) else json.dumps(valor)
+
+
+def _mask_tokens(texto: str) -> tuple[str, int]:
+    """Enmascara un JSON válido en su sitio: solo cambia las cadenas y números con PII.
+
+    Parsear el documento y volver a serializarlo entero reescribía lo que no era
+    PII: ``1234567890.123456789`` perdía decimales, ``1e400`` salía como
+    ``Infinity`` (que un JSON estricto rechaza) y cambiaban escapes y espacios.
+    Aquí el resto del texto sale byte a byte como entró, claves repetidas incluidas.
+
+    - Una cadena con PII, sea valor o clave (en un mapa como
+      ``{"ana@example.com": "admin"}`` el dato va en la clave), se decodifica, se
+      enmascara y se vuelve a escribir entera.
+    - Un número que es PII (un teléfono sin comillas; también ``612345678.0``, lo
+      que deja pandas) pasa a ser su marcador como cadena: enmascarar el texto
+      crudo daría ``{"tel": [TELEFONO]}``, JSON inválido.
+    - Una cadena que no se puede codificar (un surrogate suelto que llegó ya
+      decodificado) se reescribe con su escape, para que lo enmascarado se pueda
+      reenviar.
+    """
+    total = 0
+
+    def _sub(m: re.Match[str]) -> str:
+        nonlocal total
+        token = m.group(0)
+        # Sin escapes, la cadena es el token sin sus comillas: ahorra un parseo por token.
+        valor = token[1:-1] if token[0] == '"' and "\\" not in token else json.loads(token)
+        if isinstance(valor, float):
+            if not valor.is_integer():  # también inf: 1e400
+                return token
+            valor = int(valor)
+        res = mask_text(str(valor))
+        if not res.total and (token.isascii() or _codificable(token)):
+            return token
+        total += res.total
+        return _json_texto(res.text)
+
+    return _RE_TOKEN_JSON.sub(_sub, texto), total
 
 
 def _mask_arguments(argumentos: str) -> tuple[str, int]:
     """Argumentos de una llamada a herramienta (JSON en texto) sin PII.
 
-    Se enmascaran los valores del JSON y se vuelve a serializar solo si había
-    algo; si no es JSON (argumentos parciales, un modelo que no lo respeta) o
-    anida más de lo que el parser admite, se enmascara como texto.
+    Si no es JSON (argumentos parciales, un modelo que no lo respeta) o anida más
+    de lo que el parser admite, se enmascara como texto.
     """
     try:
-        datos = json.loads(argumentos)
-        enmascarado, total = _mask_json(datos)
+        json.loads(argumentos)
     except (ValueError, RecursionError):
         res = mask_text(argumentos)
         return (res.text if res.total else argumentos), res.total
-    if not total:
-        return argumentos, 0
-    return _json_texto(enmascarado), total
+    return _mask_tokens(argumentos)
 
 
 def _mask_function(funcion: Any) -> tuple[Any, int]:
     """``{"name": ..., "arguments": "<json>"}`` con los argumentos enmascarados.
 
     Hay clientes que mandan ``arguments`` como objeto en vez de como JSON en
-    texto y backends que lo aceptan: se mira igual y, si lleva PII, sale como el
-    JSON en texto que pide la API.
+    texto y backends que lo aceptan: se mira igual y sigue siendo un objeto, con
+    lo que no es PII tal como se habría reenviado sin enmascarar. Solo si lleva
+    un surrogate suelto, que como objeto no se puede reenviar, sale como el JSON
+    en texto ya escapado.
     """
     if not isinstance(funcion, dict):
         return funcion, 0
     argumentos = funcion.get("arguments")
     if isinstance(argumentos, dict | list):
-        argumentos = _json_texto(argumentos)
-    if not isinstance(argumentos, str):
+        crudo = json.dumps(argumentos, ensure_ascii=False)
+        texto, total = _mask_tokens(crudo)
+        if total:
+            argumentos = json.loads(texto) if _codificable(crudo) else texto
+    elif isinstance(argumentos, str):
+        argumentos, total = _mask_arguments(argumentos)
+    else:
         return funcion, 0
-    argumentos, total = _mask_arguments(argumentos)
     return ({**funcion, "arguments": argumentos} if total else funcion), total
 
 

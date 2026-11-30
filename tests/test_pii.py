@@ -220,12 +220,27 @@ def test_mask_telefono_escrito_como_decimal_entero():
 def test_mask_argumentos_enviados_como_objeto():
     """Hay clientes que no serializan `arguments`: pasaba entero sin mirar."""
     llamada = _llamada("")
-    llamada["function"]["arguments"] = {"to": "ana@example.com", "copia": ["612345678"]}
+    resto = {
+        "amount": 1234567890.1234567,
+        "uno": 1.0,
+        "n": 1,
+        "neg": -0.0,
+        "id": 10**30,
+        "big": float("inf"),  # un 1e400 del cuerpo, tal como lo deja el parser
+        "c": "año",
+        "lista": [1.5, {"k": None, "b": True}],
+    }
+    llamada["function"]["arguments"] = {"to": "ana@example.com", "copia": ["612345678"], **resto}
     msgs = [{"role": "assistant", "tool_calls": [llamada]}]
     salida, hallazgos = apply_pii(msgs, "mask")
     assert hallazgos == 2
     enviados = salida[0]["tool_calls"][0]["function"]["arguments"]
-    assert json.loads(enviados) == {"to": "[EMAIL]", "copia": ["[TELEFONO]"]}
+    # Sigue siendo un objeto y lo que no es PII se reenvia igual que sin enmascarar: 1.0 no
+    # pasa a 1, ni -0.0 a 0, ni el objeto a un texto con `Infinity` dentro.
+    assert isinstance(enviados, dict)
+    assert json.dumps(enviados) == json.dumps(
+        {"to": "[EMAIL]", "copia": ["[TELEFONO]"], **resto}
+    )
     with pytest.raises(GuardrailBlocked):
         apply_pii(msgs, "block")
     # Sin PII no se toca: sigue siendo el objeto que mandó el cliente.
@@ -252,6 +267,8 @@ SURROGATE = "\\ud83d"  # medio emoji, escapado: lo que manda un cliente que troc
     [
         # JSON en texto, el caso normal.
         ('{"to":"ana@example.com","text":"' + SURROGATE + '"}', {"to": "[EMAIL]", "text": "\ud83d"}),
+        # El surrogate en la misma cadena que la PII.
+        ('{"nota":"' + SURROGATE + ' ana@example.com"}', {"nota": "\ud83d [EMAIL]"}),
         # El surrogate en una clave.
         ('{"' + SURROGATE + '":"ana@example.com"}', {"\ud83d": "[EMAIL]"}),
         # `arguments` enviado como objeto.
@@ -277,9 +294,11 @@ def test_mask_los_argumentos_enmascarados_se_pueden_reenviar_con_un_surrogate_su
 
 def test_mask_no_escapa_los_acentos_de_los_argumentos():
     """Los escapes ASCII son solo para lo que UTF-8 no codifica: el resto sigue legible."""
-    msgs = [{"role": "assistant", "tool_calls": [_llamada('{"to":"ana@example.com","c":"año"}')]}]
+    argumentos = '{"to":"ana@example.com","c":"año","d":"año ana@example.com"}'
+    msgs = [{"role": "assistant", "tool_calls": [_llamada(argumentos)]}]
     salida, _ = apply_pii(msgs, "mask")
-    assert "año" in salida[0]["tool_calls"][0]["function"]["arguments"]
+    enviados = salida[0]["tool_calls"][0]["function"]["arguments"]
+    assert enviados == '{"to":"[EMAIL]","c":"año","d":"año [EMAIL]"}'
 
 
 async def test_el_backend_recibe_la_llamada_enmascarada_con_un_surrogate_suelto(app, client):
@@ -308,3 +327,75 @@ async def test_el_backend_recibe_la_llamada_enmascarada_con_un_surrogate_suelto(
     assert r.status_code == 200
     llamada = json.loads(ruta.calls.last.request.content)["messages"][1]["tool_calls"][0]
     assert json.loads(llamada["function"]["arguments"]) == {"to": "[EMAIL]", "text": "\ud83d"}
+
+
+@pytest.mark.parametrize(
+    "argumentos",
+    [
+        # Numeros: precision, exponentes que no caben en un float, -0, 1E5, 1.0 frente a 1
+        # y enteros gigantes.
+        '{"to":"ana@example.com","amount":1234567890.123456789,"big":1e400,"neg":-0,'
+        '"exp":1E5,"uno":1.0,"n":1,"id":123456789012345678901234567890}',
+        # Escapes de las cadenas que no se tocan, con un surrogate suelto entre ellos.
+        '{"to":"ana@example.com","a":"a\\u00f1o","b":"x\\/y","c":"\\ud83d","d":"tab\\there"}',
+        # Espacios y saltos de linea entre los elementos.
+        '{ "to" : "ana@example.com" ,\n\t"lista": [ 1 , 2 ],  "obj": { } }',
+        # Claves repetidas y los literales que solo acepta el parser de Python.
+        '{"to":"ana@example.com","dup":1,"dup":2,"x":NaN,"y":-Infinity}',
+        # La PII en un valor que otra clave igual deja tapado: antes ni se miraba.
+        '{"to":"ana@example.com","to":"x"}',
+        # La PII en una clave: su valor y las demas claves no cambian.
+        '{"ana@example.com" : 1.50, "k\\u00e9y": 1e400}',
+    ],
+)
+def test_mask_solo_cambia_la_pii_y_el_resto_sale_byte_a_byte(argumentos):
+    """Enmascarar un correo no puede corromper las demas entradas de la herramienta.
+
+    Parsear los argumentos y volver a serializarlos enteros reescribia lo que no era PII:
+    `1234567890.123456789` perdia decimales, `1e400` salia como `Infinity` (que un JSON
+    estricto rechaza) y cambiaban los escapes y los espacios. Sin PII pasaban intactos.
+    """
+    msgs = [{"role": "assistant", "tool_calls": [_llamada(argumentos)]}]
+    salida, hallazgos = apply_pii(msgs, "mask")
+    assert hallazgos == 1
+    enviados = salida[0]["tool_calls"][0]["function"]["arguments"]
+    assert enviados == argumentos.replace('"ana@example.com"', '"[EMAIL]"')
+
+
+def test_mask_un_numero_con_pii_no_arrastra_a_los_demas():
+    argumentos = '{"tel": 612345678, "fijo": 912345678.0, "importe": 1.10, "big": 1e400}'
+    msgs = [{"role": "assistant", "tool_calls": [_llamada(argumentos)]}]
+    salida, hallazgos = apply_pii(msgs, "mask")
+    assert hallazgos == 2
+    enviados = salida[0]["tool_calls"][0]["function"]["arguments"]
+    assert enviados == '{"tel": "[TELEFONO]", "fijo": "[TELEFONO]", "importe": 1.10, "big": 1e400}'
+
+
+async def test_el_backend_recibe_los_argumentos_tal_cual_salvo_la_pii(app, client):
+    import respx
+    from httpx import Response
+
+    from tests.conftest import chat_response
+
+    clave = crear_clave(app, name="agente-literal", pii_mode="mask")
+    argumentos = '{ "to": "ana@example.com", "amount": 1234567890.123456789, "big": 1e400 }'
+    payload = {
+        "model": "fast",
+        "messages": [
+            {"role": "user", "content": "Paga a Ana"},
+            {"role": "assistant", "content": None, "tool_calls": [_llamada(argumentos)]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "hecho"},
+        ],
+    }
+    with respx.mock(assert_all_called=True) as mock:
+        ruta = mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=chat_response())
+        )
+        r = await client.post(
+            "/v1/chat/completions", json=payload, headers={"Authorization": f"Bearer {clave}"}
+        )
+    assert r.status_code == 200
+    llamada = json.loads(ruta.calls.last.request.content)["messages"][1]["tool_calls"][0]
+    assert llamada["function"]["arguments"] == (
+        '{ "to": "[EMAIL]", "amount": 1234567890.123456789, "big": 1e400 }'
+    )
