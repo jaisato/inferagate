@@ -188,17 +188,25 @@ def _mask_content(contenido: Any) -> tuple[Any, int]:
 
 
 def _mask_json(valor: Any) -> tuple[Any, int]:
-    """Enmascara los valores de un JSON ya parseado (no sus claves).
+    """Enmascara un JSON ya parseado: sus valores y las claves de sus objetos.
 
     Un número que es PII (un teléfono escrito sin comillas) se sustituye por su
     marcador como cadena: dejarlo tal cual lo enviaría en claro y enmascarar el
-    texto crudo produciría ``{"tel": [TELEFONO]}``, JSON inválido.
+    texto crudo produciría ``{"tel": [TELEFONO]}``, JSON inválido. ``612345678.0``
+    (el mismo teléfono tras pasar por pandas) cuenta como el entero.
+
+    Las claves también son datos cuando el objeto es un mapa
+    (``{"ana@example.com": "admin"}``): sin mirarlas pasaban en claro y no
+    disparaban el bloqueo. Dos claves que quedan con el mismo marcador se funden
+    en una.
     """
     if isinstance(valor, str):
         res = mask_text(valor)
         return (res.text if res.total else valor), res.total
-    if isinstance(valor, int) and not isinstance(valor, bool):
-        res = mask_text(str(valor))
+    if isinstance(valor, bool):
+        return valor, 0
+    if isinstance(valor, int) or (isinstance(valor, float) and valor.is_integer()):
+        res = mask_text(str(int(valor)))
         return (res.text if res.total else valor), res.total
     if isinstance(valor, list):
         total = 0
@@ -212,9 +220,10 @@ def _mask_json(valor: Any) -> tuple[Any, int]:
         total = 0
         campos: dict[str, Any] = {}
         for clave, elemento in valor.items():
+            clave_nueva, en_clave = _mask_json(clave)
             nuevo, n = _mask_json(elemento)
-            campos[clave] = nuevo
-            total += n
+            campos[clave_nueva] = nuevo
+            total += en_clave + n
         return (campos if total else valor), total
     return valor, 0
 
@@ -238,10 +247,20 @@ def _mask_arguments(argumentos: str) -> tuple[str, int]:
 
 
 def _mask_function(funcion: Any) -> tuple[Any, int]:
-    """``{"name": ..., "arguments": "<json>"}`` con los argumentos enmascarados."""
-    if not isinstance(funcion, dict) or not isinstance(funcion.get("arguments"), str):
+    """``{"name": ..., "arguments": "<json>"}`` con los argumentos enmascarados.
+
+    Hay clientes que mandan ``arguments`` como objeto en vez de como JSON en
+    texto y backends que lo aceptan: se mira igual y, si lleva PII, sale como el
+    JSON en texto que pide la API.
+    """
+    if not isinstance(funcion, dict):
         return funcion, 0
-    argumentos, total = _mask_arguments(funcion["arguments"])
+    argumentos = funcion.get("arguments")
+    if isinstance(argumentos, dict | list):
+        argumentos = json.dumps(argumentos, ensure_ascii=False)
+    if not isinstance(argumentos, str):
+        return funcion, 0
+    argumentos, total = _mask_arguments(argumentos)
     return ({**funcion, "arguments": argumentos} if total else funcion), total
 
 
@@ -257,6 +276,13 @@ def _mask_tool_calls(llamadas: Any) -> tuple[Any, int]:
             if n:
                 llamada = {**llamada, "function": funcion}
                 total += n
+            # Herramientas `custom`: su argumento es texto libre en `custom.input`.
+            custom = llamada.get("custom")
+            if isinstance(custom, dict):
+                entrada, n = _mask_content(custom.get("input"))
+                if n:
+                    llamada = {**llamada, "custom": {**custom, "input": entrada}}
+                    total += n
         salida.append(llamada)
     return (salida if total else llamadas), total
 

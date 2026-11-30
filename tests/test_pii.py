@@ -194,3 +194,51 @@ async def test_el_backend_recibe_las_tool_calls_enmascaradas(app, client):
     assert "ana@example.com" not in enviado
     llamada = json.loads(enviado)["messages"][1]["tool_calls"][0]
     assert json.loads(llamada["function"]["arguments"]) == {"to": "[EMAIL]"}
+
+
+def test_mask_enmascara_tambien_las_claves_de_los_argumentos():
+    """Un mapa lleva el dato en la clave: sin mirarla pasaba en claro."""
+    argumentos = json.dumps({"ana@example.com": "admin", "moviles": {"612345678": "Ana"}})
+    msgs = [{"role": "assistant", "tool_calls": [_llamada(argumentos)]}]
+    salida, hallazgos = apply_pii(msgs, "mask")
+    assert hallazgos == 2
+    enviados = json.loads(salida[0]["tool_calls"][0]["function"]["arguments"])
+    assert enviados == {"[EMAIL]": "admin", "moviles": {"[TELEFONO]": "Ana"}}
+    with pytest.raises(GuardrailBlocked):
+        apply_pii(msgs, "block")
+
+
+def test_mask_telefono_escrito_como_decimal_entero():
+    """`612345678.0`: el mismo teléfono tras pasar por pandas."""
+    msgs = [{"role": "assistant", "tool_calls": [_llamada('{"tel": 612345678.0, "x": 0.5}')]}]
+    salida, hallazgos = apply_pii(msgs, "mask")
+    assert hallazgos == 1
+    enviados = json.loads(salida[0]["tool_calls"][0]["function"]["arguments"])
+    assert enviados == {"tel": "[TELEFONO]", "x": 0.5}
+
+
+def test_mask_argumentos_enviados_como_objeto():
+    """Hay clientes que no serializan `arguments`: pasaba entero sin mirar."""
+    llamada = _llamada("")
+    llamada["function"]["arguments"] = {"to": "ana@example.com", "copia": ["612345678"]}
+    msgs = [{"role": "assistant", "tool_calls": [llamada]}]
+    salida, hallazgos = apply_pii(msgs, "mask")
+    assert hallazgos == 2
+    enviados = salida[0]["tool_calls"][0]["function"]["arguments"]
+    assert json.loads(enviados) == {"to": "[EMAIL]", "copia": ["[TELEFONO]"]}
+    with pytest.raises(GuardrailBlocked):
+        apply_pii(msgs, "block")
+    # Sin PII no se toca: sigue siendo el objeto que mandó el cliente.
+    llamada["function"]["arguments"] = {"ciudad": "Valencia"}
+    assert apply_pii(msgs, "mask") == (msgs, 0)
+
+
+def test_mask_entrada_de_una_herramienta_custom():
+    """Las herramientas `custom` llevan su argumento como texto en `custom.input`."""
+    llamada = {"id": "call_1", "type": "custom", "custom": {"name": "nota", "input": "DNI 12345678Z"}}
+    msgs = [{"role": "assistant", "tool_calls": [llamada]}]
+    salida, hallazgos = apply_pii(msgs, "mask")
+    assert hallazgos == 1
+    assert salida[0]["tool_calls"][0]["custom"] == {"name": "nota", "input": "DNI [DNI]"}
+    with pytest.raises(GuardrailBlocked):
+        apply_pii(msgs, "block")
