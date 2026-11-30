@@ -188,10 +188,19 @@ def _mask_content(contenido: Any) -> tuple[Any, int]:
     return contenido, 0
 
 
-# Cadenas y números de un JSON válido, en el orden en que aparecen. Fuera de las
-# cadenas solo quedan estructura, espacios y true/false/null, así que reconocer
-# antes las cadenas basta para no tomar sus dígitos por números.
-_RE_TOKEN_JSON = re.compile(r'"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?')
+# Un token JSON con los espacios que lleva delante: cadena (1), número (2),
+# literal (3) o estructura (4). Es la gramática de ``json.loads`` (con NaN e
+# Infinity, que también escribe ``json.dumps``), pero aquí nada se convierte ni
+# se recorre en profundidad: ningún límite del parser decide si es JSON.
+_RE_TOKEN_JSON = re.compile(
+    r"[ \t\n\r]*(?:"
+    r'("(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*")'
+    r"|(-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
+    r"|(true|false|null|NaN|-?Infinity)"
+    r"|([\[\]{}:,])"
+    r")"
+)
+_ABRE_OBJETO, _ABRE_LISTA = ord("{"), ord("[")
 
 
 # Un entero con más cifras no es un dato personal (un IBAN tiene 24 caracteres) y
@@ -245,58 +254,98 @@ def _json_texto(valor: Any) -> str:
     return texto if _codificable(texto) else json.dumps(valor)
 
 
-def _mask_tokens(texto: str) -> tuple[str, int]:
-    """Enmascara un JSON válido en su sitio: solo cambia las cadenas y números con PII.
+def _mask_tokens(texto: str) -> tuple[str, int] | None:
+    """Enmascara un JSON en su sitio: solo cambia las cadenas y números con PII.
 
-    Parsear el documento y volver a serializarlo entero reescribía lo que no era
-    PII: ``1234567890.123456789`` perdía decimales, ``1e400`` salía como
-    ``Infinity`` (que un JSON estricto rechaza) y cambiaban escapes y espacios.
-    Aquí el resto del texto sale byte a byte como entró, claves repetidas incluidas.
+    Devuelve None si el texto no es JSON. Lo decide este mismo recorrido, token a
+    token y con una pila propia, no ``json.loads``: un entero de más de 4300
+    cifras o un anidamiento por encima del límite de recursión son JSON válido
+    que el parser de Python rechaza, y esos documentos caían al enmascarado de
+    solo texto, que deja ``{"tel": [TELEFONO]}``, JSON inválido.
+
+    Tampoco se vuelve a serializar el documento: eso reescribía lo que no era
+    PII (``1234567890.123456789`` perdía decimales, ``1e400`` salía como
+    ``Infinity``, cambiaban escapes y espacios). El resto del texto sale byte a
+    byte como entró, claves repetidas incluidas.
 
     - Una cadena con PII, sea valor o clave (en un mapa como
       ``{"ana@example.com": "admin"}`` el dato va en la clave), se decodifica, se
       enmascara y se vuelve a escribir entera.
     - Un número que es PII (un teléfono sin comillas; ver ``_cifras_si_entero``)
-      pasa a ser su marcador como cadena: enmascarar el texto crudo daría
-      ``{"tel": [TELEFONO]}``, JSON inválido.
+      pasa a ser su marcador como cadena.
     - Una cadena que no se puede codificar (un surrogate suelto que llegó ya
       decodificado) se reescribe con su escape, para que lo enmascarado se pueda
       reenviar.
     """
-    total = 0
-
-    def _sub(m: re.Match[str]) -> str:
-        nonlocal total
-        token = m.group(0)
-        valor: str | None
-        if token[0] == '"':
-            # Sin escapes, la cadena es el token sin sus comillas: ahorra un parseo por token.
-            valor = token[1:-1] if "\\" not in token else json.loads(token)
-        else:
-            valor = _cifras_si_entero(token)
-        if valor is None:
-            return token
-        res = mask_text(valor)
-        if not res.total and (token.isascii() or _codificable(token)):
-            return token
-        total += res.total
-        return _json_texto(res.text)
-
-    return _RE_TOKEN_JSON.sub(_sub, texto), total
+    partes: list[str] = []
+    copiado = pos = total = 0
+    pila = bytearray()  # contenedores abiertos: un byte por nivel, por hondo que sea
+    # Qué puede venir: v valor · V valor o ] · k clave · K clave o } · : · , (o cierre) · $ fin
+    espera = "v"
+    while (m := _RE_TOKEN_JSON.match(texto, pos)) is not None:
+        pos = m.end()
+        cadena, numero, literal, signo = m.groups()
+        if signo is None:
+            if cadena is not None and espera in "kK":
+                espera = ":"
+            elif espera in "vV":
+                espera = "," if pila else "$"
+            else:
+                return None
+            token = cadena or numero
+            if token is None:  # true, false, null...
+                continue
+            valor: str | None
+            if cadena is None:
+                valor = _cifras_si_entero(token)
+            else:
+                # Sin escapes, la cadena es el token sin sus comillas: ahorra un parseo.
+                valor = token[1:-1] if "\\" not in token else json.loads(token)
+            if valor is None:
+                continue
+            res = mask_text(valor)
+            if res.total or not (token.isascii() or _codificable(token)):
+                total += res.total
+                partes += (texto[copiado : pos - len(token)], _json_texto(res.text))
+                copiado = pos
+        elif signo in "{[":
+            if espera not in "vV":
+                return None
+            pila.append(ord(signo))
+            espera = "K" if signo == "{" else "V"
+        elif signo in "}]":
+            abre, vacio = (_ABRE_OBJETO, "K") if signo == "}" else (_ABRE_LISTA, "V")
+            if not pila or pila[-1] != abre or espera not in (",", vacio):
+                return None
+            pila.pop()
+            espera = "," if pila else "$"
+        elif signo == ":":
+            if espera != ":":
+                return None
+            espera = "v"
+        else:  # una coma: solo tras un valor, y entonces la pila no está vacía
+            if espera != ",":
+                return None
+            espera = "k" if pila[-1] == _ABRE_OBJETO else "v"
+    if espera != "$" or texto[pos:].strip(" \t\n\r"):
+        return None
+    if not partes:
+        return texto, 0
+    partes.append(texto[copiado:])
+    return "".join(partes), total
 
 
 def _mask_arguments(argumentos: str) -> tuple[str, int]:
     """Argumentos de una llamada a herramienta (JSON en texto) sin PII.
 
-    Si no es JSON (argumentos parciales, un modelo que no lo respeta) o anida más
-    de lo que el parser admite, se enmascara como texto.
+    Solo si no son JSON (argumentos parciales, un modelo que no lo respeta) se
+    enmascaran como texto.
     """
-    try:
-        json.loads(argumentos)
-    except (ValueError, RecursionError):
+    resultado = _mask_tokens(argumentos)
+    if resultado is None:
         res = mask_text(argumentos)
         return (res.text if res.total else argumentos), res.total
-    return _mask_tokens(argumentos)
+    return resultado
 
 
 def _mask_function(funcion: Any) -> tuple[Any, int]:
@@ -314,7 +363,7 @@ def _mask_function(funcion: Any) -> tuple[Any, int]:
     argumentos = funcion.get("arguments")
     if isinstance(argumentos, dict | list):
         crudo = json.dumps(argumentos, ensure_ascii=False)
-        texto, total = _mask_tokens(crudo)
+        texto, total = _mask_arguments(crudo)
         if total:
             argumentos = json.loads(texto) if _codificable(crudo) else texto
     elif isinstance(argumentos, str):

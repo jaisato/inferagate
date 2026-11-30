@@ -474,3 +474,151 @@ async def test_block_no_rechaza_un_importe_que_parece_un_telefono(app, client):
     assert r.status_code == 200
     llamada = json.loads(ruta.calls.last.request.content)["messages"][1]["tool_calls"][0]
     assert llamada["function"]["arguments"] == argumentos
+
+
+def test_mask_un_entero_que_python_no_convierte_no_estropea_el_json():
+    """Hallazgo de Codex: mas de 4300 cifras y `json.loads` falla, pero el JSON es valido.
+
+    El documento caia al camino de solo texto y `"tel": 612345678` salia como
+    `"tel": [TELEFONO]`, sin comillas: unos argumentos validos dejaban de ser JSON.
+    """
+    enorme = "9" * 4500
+    argumentos = '{"id": ' + enorme + ', "tel": 612345678}'
+    msgs = [{"role": "assistant", "tool_calls": [_llamada(argumentos)]}]
+    salida, hallazgos = apply_pii(msgs, "mask")
+    assert hallazgos == 1
+    enviados = salida[0]["tool_calls"][0]["function"]["arguments"]
+    assert enviados == '{"id": ' + enorme + ', "tel": "[TELEFONO]"}'
+
+
+@pytest.mark.parametrize(("abre", "cierra"), [("[", "]"), ('{"k":', "}")])
+def test_mask_un_json_mas_anidado_que_el_limite_de_recursion_sigue_siendo_json(abre, cierra):
+    """El otro limite del parser: con 20 000 niveles `json.loads` da RecursionError."""
+    niveles = 20_000
+    dentro = '{"tel": 612345678, "to": "ana@example.com", "n": 1.50}'
+    argumentos = abre * niveles + dentro + cierra * niveles
+    msgs = [{"role": "assistant", "tool_calls": [_llamada(argumentos)]}]
+    salida, hallazgos = apply_pii(msgs, "mask")
+    assert hallazgos == 2
+    enviados = salida[0]["tool_calls"][0]["function"]["arguments"]
+    assert enviados == (
+        abre * niveles + '{"tel": "[TELEFONO]", "to": "[EMAIL]", "n": 1.50}' + cierra * niveles
+    )
+
+
+# Tokens para generar documentos JSON: (como entra, como debe salir).
+_SIN_PII = [
+    '""', '"hola"', '"año"', '"a\\u00f1o"', '"x\\/y"', '"tab\\there"', '"comillas \\" y \\\\"',
+    '"😀"', '"\\ud83d\\ude00"', '"\\ud83d"', '"{no es json"', '"612345678901"',
+    "0", "-0", "1.0", "1E5", "1e400", "1e999999999", "1e99999999999999999999999",
+    "-612345678", "612345678.00000001", "1234567890.123456789", "9" * 30, "9" * 5000,
+    "true", "false", "null", "NaN", "Infinity", "-Infinity",
+]  # fmt: skip
+_CON_PII = [
+    ('"ana@example.com"', '"[EMAIL]"'),
+    ('"ana\\u0040example.com"', '"[EMAIL]"'),
+    ('"llama al 612 345 678"', '"llama al [TELEFONO]"'),
+    ('"a\\u00f1o 12345678Z"', '"año [DNI]"'),
+    ('"😀 ana@example.com"', '"😀 [EMAIL]"'),
+    ('"\\ud83d ana@example.com"', '"\\ud83d [EMAIL]"'),
+    ("612345678", '"[TELEFONO]"'),
+    ("912345678.0", '"[TELEFONO]"'),
+    ("6.12345678e8", '"[TELEFONO]"'),
+]
+_CLAVES = [('"a"', '"a"'), ('"a"', '"a"'), ('"clave \\u00f1"', '"clave \\u00f1"'), _CON_PII[0]]
+
+
+def _json_generado(rng, nivel=0):
+    """Un JSON valido cualquiera: (entrada, salida esperada, tokens con PII)."""
+    espacio = rng.choice(["", "", " ", "\n\t", "  "])
+    tirada = rng.random()
+    if nivel > 3 or tirada < 0.45:
+        if rng.random() < 0.3:
+            entra, sale = rng.choice(_CON_PII)
+            return espacio + entra + espacio, espacio + sale + espacio, 1
+        token = rng.choice(_SIN_PII)
+        return espacio + token + espacio, espacio + token + espacio, 0
+    hijos = [_json_generado(rng, nivel + 1) for _ in range(rng.randint(0, 4))]
+    con_pii = sum(h[2] for h in hijos)
+    if tirada < 0.7:
+        return (
+            espacio + "[" + ",".join(h[0] for h in hijos) + "]",
+            espacio + "[" + ",".join(h[1] for h in hijos) + "]",
+            con_pii,
+        )
+    claves = [rng.choice(_CLAVES) for _ in hijos]  # con repetidas
+    con_pii += sum(clave is _CON_PII[0] for clave in claves)
+    return (
+        espacio + "{" + ",".join(c[0] + ":" + h[0] for c, h in zip(claves, hijos, strict=True)) + "}",
+        espacio + "{" + ",".join(c[1] + ":" + h[1] for c, h in zip(claves, hijos, strict=True)) + "}",
+        con_pii,
+    )
+
+
+def test_propiedad_un_json_valido_sale_valido_y_solo_cambian_los_tokens_con_pii():
+    """La propiedad de fondo, sobre documentos generados (semilla fija, sin red ni reloj).
+
+    Si los argumentos son JSON valido, lo enmascarado es JSON valido con la misma
+    estructura, y es el mismo texto salvo los tokens con PII. Vale tambien para lo que el
+    parser de Python no puede: enteros de 5000 cifras, exponentes enormes y anidamiento por
+    encima del limite de recursion. `mask` y `block` clasifican igual.
+    """
+    import random
+
+    rng = random.Random(20261130)
+    for i in range(400):
+        entrada, esperada, con_pii = _json_generado(rng)
+        if i % 40 == 0:  # de vez en cuando, mas hondo de lo que `json.loads` recorre
+            niveles = rng.choice([500, 12_000])
+            entrada = "[" * niveles + entrada + "]" * niveles
+            esperada = "[" * niveles + esperada + "]" * niveles
+        if i % 50 == 1:  # y una cadena larga
+            entrada = '["' + "x" * 200_000 + '",' + entrada + "]"
+            esperada = '["' + "x" * 200_000 + '",' + esperada + "]"
+        msgs = [{"role": "assistant", "tool_calls": [_llamada(entrada)]}]
+        salida, hallazgos = apply_pii(msgs, "mask")
+        enviados = salida[0]["tool_calls"][0]["function"]["arguments"]
+        assert enviados == esperada, entrada[:300]
+        assert hallazgos == con_pii, entrada[:300]
+        enviados.encode("utf-8")
+        if "[" * 5000 not in enviados:  # el parser de Python como juez, donde llega
+            json.loads(enviados, parse_int=str, parse_float=str, parse_constant=str)
+        if con_pii:
+            with pytest.raises(GuardrailBlocked):
+                apply_pii(msgs, "block")
+        else:
+            assert apply_pii(msgs, "block") == (msgs, 0)
+
+
+@pytest.mark.parametrize(
+    "argumentos",
+    [
+        '{"tel": 612345678,}',  # coma de mas
+        "[612345678,]",
+        '{"tel" 612345678}',  # falta el :
+        '{"tel":: 612345678}',
+        "{tel: 612345678}",  # clave sin comillas
+        "[1 612345678]",  # falta la coma
+        '{"a": 1} 612345678',  # algo detras del documento
+        "612345678]",  # cierre sin abrir
+        '{"tel": 612345678',  # sin cerrar: argumentos a medias
+        '["a": 612345678]',  # : dentro de una lista
+        '{"a", 612345678}',  # , donde va el :
+        '{"a": 1, [612345678]}',  # un valor donde va una clave
+        "{'tel': 612345678}",  # comillas simples
+        '{"tel": 612345678} // nota',
+        '{"a": "\\x", "tel": 612345678}',  # escape que JSON no tiene
+    ],
+)
+def test_solo_lo_que_no_es_json_se_enmascara_como_texto(argumentos):
+    """El camino de solo texto (sin comillas en el marcador) es para el JSON mal formado.
+
+    Lo decide la gramatica, no un limite del parser: ver los tests de arriba.
+    """
+    msgs = [{"role": "assistant", "tool_calls": [_llamada(argumentos)]}]
+    salida, hallazgos = apply_pii(msgs, "mask")
+    assert hallazgos == 1
+    enviados = salida[0]["tool_calls"][0]["function"]["arguments"]
+    assert enviados == argumentos.replace("612345678", "[TELEFONO]")
+    with pytest.raises(GuardrailBlocked):
+        apply_pii(msgs, "block")
