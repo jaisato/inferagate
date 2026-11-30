@@ -242,3 +242,69 @@ def test_mask_entrada_de_una_herramienta_custom():
     assert salida[0]["tool_calls"][0]["custom"] == {"name": "nota", "input": "DNI [DNI]"}
     with pytest.raises(GuardrailBlocked):
         apply_pii(msgs, "block")
+
+
+SURROGATE = "\\ud83d"  # medio emoji, escapado: lo que manda un cliente que troceó el texto
+
+
+@pytest.mark.parametrize(
+    ("argumentos", "esperado"),
+    [
+        # JSON en texto, el caso normal.
+        ('{"to":"ana@example.com","text":"' + SURROGATE + '"}', {"to": "[EMAIL]", "text": "\ud83d"}),
+        # El surrogate en una clave.
+        ('{"' + SURROGATE + '":"ana@example.com"}', {"\ud83d": "[EMAIL]"}),
+        # `arguments` enviado como objeto.
+        ({"to": "ana@example.com", "text": "\ud83d"}, {"to": "[EMAIL]", "text": "\ud83d"}),
+    ],
+)
+def test_mask_los_argumentos_enmascarados_se_pueden_reenviar_con_un_surrogate_suelto(
+    argumentos, esperado
+):
+    """Al parsear los argumentos, un surrogate suelto escapado queda literal en la cadena.
+
+    Serializados de nuevo sin escaparlo, la petición al backend no se podía codificar en
+    UTF-8 (UnicodeEncodeError, un 500); sin PII el mismo mensaje se reenviaba tal cual.
+    """
+    llamada = _llamada("")
+    llamada["function"]["arguments"] = argumentos
+    salida, hallazgos = apply_pii([{"role": "assistant", "tool_calls": [llamada]}], "mask")
+    assert hallazgos == 1
+    enviados = salida[0]["tool_calls"][0]["function"]["arguments"]
+    enviados.encode("utf-8")  # lo que hace el cliente HTTP con la petición
+    assert json.loads(enviados) == esperado
+
+
+def test_mask_no_escapa_los_acentos_de_los_argumentos():
+    """Los escapes ASCII son solo para lo que UTF-8 no codifica: el resto sigue legible."""
+    msgs = [{"role": "assistant", "tool_calls": [_llamada('{"to":"ana@example.com","c":"año"}')]}]
+    salida, _ = apply_pii(msgs, "mask")
+    assert "año" in salida[0]["tool_calls"][0]["function"]["arguments"]
+
+
+async def test_el_backend_recibe_la_llamada_enmascarada_con_un_surrogate_suelto(app, client):
+    import respx
+    from httpx import Response
+
+    from tests.conftest import chat_response
+
+    clave = crear_clave(app, name="agente-surrogate", pii_mode="mask")
+    argumentos = '{"to":"ana@example.com","text":"' + SURROGATE + '"}'
+    payload = {
+        "model": "fast",
+        "messages": [
+            {"role": "user", "content": "Escribe a Ana"},
+            {"role": "assistant", "content": None, "tool_calls": [_llamada(argumentos)]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "enviado"},
+        ],
+    }
+    with respx.mock(assert_all_called=True) as mock:
+        ruta = mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=chat_response())
+        )
+        r = await client.post(
+            "/v1/chat/completions", json=payload, headers={"Authorization": f"Bearer {clave}"}
+        )
+    assert r.status_code == 200
+    llamada = json.loads(ruta.calls.last.request.content)["messages"][1]["tool_calls"][0]
+    assert json.loads(llamada["function"]["arguments"]) == {"to": "[EMAIL]", "text": "\ud83d"}

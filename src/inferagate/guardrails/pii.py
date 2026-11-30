@@ -228,6 +228,23 @@ def _mask_json(valor: Any) -> tuple[Any, int]:
     return valor, 0
 
 
+def _json_texto(valor: Any) -> str:
+    """JSON en texto: legible (sin escapar lo que no es ASCII) siempre que se pueda reenviar.
+
+    Un surrogate suelto escapado en el original (``"\\ud83d"``, medio emoji de un
+    texto troceado) queda literal al parsear y UTF-8 no lo codifica: la petición
+    al backend fallaba con UnicodeEncodeError, un 500. Solo entonces se serializa
+    con escapes ASCII, que lo dejan como llegó (lo mismo que hace
+    ``_RespuestaBackend`` con las respuestas).
+    """
+    texto = json.dumps(valor, ensure_ascii=False)
+    try:
+        texto.encode()
+    except UnicodeEncodeError:
+        return json.dumps(valor)
+    return texto
+
+
 def _mask_arguments(argumentos: str) -> tuple[str, int]:
     """Argumentos de una llamada a herramienta (JSON en texto) sin PII.
 
@@ -243,7 +260,7 @@ def _mask_arguments(argumentos: str) -> tuple[str, int]:
         return (res.text if res.total else argumentos), res.total
     if not total:
         return argumentos, 0
-    return json.dumps(enmascarado, ensure_ascii=False), total
+    return _json_texto(enmascarado), total
 
 
 def _mask_function(funcion: Any) -> tuple[Any, int]:
@@ -257,7 +274,7 @@ def _mask_function(funcion: Any) -> tuple[Any, int]:
         return funcion, 0
     argumentos = funcion.get("arguments")
     if isinstance(argumentos, dict | list):
-        argumentos = json.dumps(argumentos, ensure_ascii=False)
+        argumentos = _json_texto(argumentos)
     if not isinstance(argumentos, str):
         return funcion, 0
     argumentos, total = _mask_arguments(argumentos)
