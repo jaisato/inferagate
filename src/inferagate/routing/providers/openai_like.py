@@ -8,6 +8,7 @@ payload tal cual (passthrough fiel del contrato OpenAI).
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from collections.abc import AsyncIterator
@@ -122,11 +123,23 @@ def _headers(backend: BackendConfig) -> dict[str, str]:
     return headers
 
 
-def prepare_payload(payload: dict[str, Any], backend: BackendConfig) -> dict[str, Any]:
-    """Copia el payload sustituyendo el alias por el modelo real del backend."""
-    nuevo = dict(payload)
-    nuevo["model"] = backend.model
-    return nuevo
+def request_body(payload: dict[str, Any], backend: BackendConfig) -> bytes:
+    """Cuerpo JSON de la petición al backend, con el alias sustituido por su modelo real.
+
+    Sale como lo serializa httpx (UTF-8, compacto, sin NaN) salvo en un caso: un
+    surrogate suelto escapado en el cuerpo del cliente (``"\\ud83d"``, medio emoji
+    de un texto troceado) queda literal al parsear y UTF-8 no lo codifica. httpx
+    lanzaba UnicodeEncodeError: un 500 que además contaba como fallo del backend
+    en su breaker. Solo entonces se usan escapes ASCII, que lo dejan como llegó
+    (lo mismo que hace ``_RespuestaBackend`` con las respuestas).
+    """
+    datos = {**payload, "model": backend.model}
+    try:
+        return json.dumps(
+            datos, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(datos, separators=(",", ":"), allow_nan=False).encode("ascii")
 
 
 async def chat_completions(
@@ -137,7 +150,7 @@ async def chat_completions(
     cliente: ni retry ni fallback)."""
     resp = await client.post(
         f"{backend.base_url}/chat/completions",
-        json=prepare_payload(payload, backend),
+        content=request_body(payload, backend),
         headers=_headers(backend),
         timeout=backend.timeout,
     )
@@ -151,7 +164,7 @@ async def embeddings(
     """POST /embeddings (no-stream). Misma política de errores que el chat."""
     resp = await client.post(
         f"{backend.base_url}/embeddings",
-        json=prepare_payload(payload, backend),
+        content=request_body(payload, backend),
         headers=_headers(backend),
         timeout=backend.timeout,
     )
@@ -172,7 +185,7 @@ async def stream_chat_completions(
     async with client.stream(
         "POST",
         f"{backend.base_url}/chat/completions",
-        json=prepare_payload(payload, backend),
+        content=request_body(payload, backend),
         headers=_headers(backend),
         timeout=backend.timeout,
     ) as resp:

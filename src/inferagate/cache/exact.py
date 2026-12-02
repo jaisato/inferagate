@@ -85,7 +85,9 @@ def build_key(model_real: str, payload: dict[str, Any], scope: str | None = None
         "params": relevant_params(payload),
     }
     canonico = json.dumps(material, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return "igcache:" + hashlib.sha256(canonico.encode("utf-8")).hexdigest()
+    # surrogatepass: un surrogate suelto en el prompt lanzaba aquí (un 500 antes de llamar
+    # al backend); las claves del resto de textos no cambian.
+    return "igcache:" + hashlib.sha256(canonico.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def should_cache(payload: dict[str, Any], settings: Settings) -> bool:

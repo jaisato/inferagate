@@ -271,8 +271,6 @@ SURROGATE = "\\ud83d"  # medio emoji, escapado: lo que manda un cliente que troc
         ('{"nota":"' + SURROGATE + ' ana@example.com"}', {"nota": "\ud83d [EMAIL]"}),
         # El surrogate en una clave.
         ('{"' + SURROGATE + '":"ana@example.com"}', {"\ud83d": "[EMAIL]"}),
-        # `arguments` enviado como objeto.
-        ({"to": "ana@example.com", "text": "\ud83d"}, {"to": "[EMAIL]", "text": "\ud83d"}),
     ],
 )
 def test_mask_los_argumentos_enmascarados_se_pueden_reenviar_con_un_surrogate_suelto(
@@ -290,6 +288,19 @@ def test_mask_los_argumentos_enmascarados_se_pueden_reenviar_con_un_surrogate_su
     enviados = salida[0]["tool_calls"][0]["function"]["arguments"]
     enviados.encode("utf-8")  # lo que hace el cliente HTTP con la petición
     assert json.loads(enviados) == esperado
+
+
+def test_mask_unos_arguments_objeto_con_un_surrogate_suelto_siguen_siendo_un_objeto():
+    """Salían como JSON en texto ya escapado porque el objeto no se podía reenviar.
+
+    Ahora el surrogate lo escapa quien serializa la petición al backend (``request_body``).
+    """
+    llamada = _llamada("")
+    llamada["function"]["arguments"] = {"to": "ana@example.com", "text": "\ud83d"}
+    salida, hallazgos = apply_pii([{"role": "assistant", "tool_calls": [llamada]}], "mask")
+    assert hallazgos == 1
+    enviados = salida[0]["tool_calls"][0]["function"]["arguments"]
+    assert enviados == {"to": "[EMAIL]", "text": "\ud83d"}
 
 
 def test_mask_no_escapa_los_acentos_de_los_argumentos():
