@@ -147,7 +147,7 @@ def _reenviado(ruta) -> dict:
 @pytest.mark.parametrize("mensajes", MENSAJES_CON_SURROGATE.values(), ids=list(MENSAJES_CON_SURROGATE))
 async def test_un_surrogate_suelto_se_reenvia_al_backend(app, client, mensajes, pii_mode, stream):
     """Daba UnicodeEncodeError al serializar la petición: un 500, también sin guardarraíles,
-    que además contaba como fallo del backend (tres seguidos abrían su breaker)."""
+    que además contaba como fallo del backend en su breaker."""
     clave = crear_clave(app, name="surrogate", pii_mode=pii_mode)
     payload = {"model": "fast", "messages": mensajes, "max_tokens": 16, "stream": stream}
     if stream:
