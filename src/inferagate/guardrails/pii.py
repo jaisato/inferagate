@@ -369,19 +369,18 @@ def _mask_function(funcion: Any) -> tuple[Any, int]:
 
     Hay clientes que mandan ``arguments`` como objeto en vez de como JSON en
     texto y backends que lo aceptan: se mira igual y sigue siendo un objeto, con
-    lo que no es PII tal como se habría reenviado sin enmascarar. Solo si lleva
-    un surrogate suelto, que como objeto no se puede reenviar, sale como el JSON
-    en texto ya escapado. Sus números ya pasaron por float al parsear el cuerpo:
-    aquí ``612345678.00000001`` llega como ``612345678.0``.
+    lo que no es PII tal como se habría reenviado sin enmascarar, también si lleva
+    un surrogate suelto (lo escapa el cliente del backend al serializar la
+    petición). Sus números ya pasaron por float al parsear el cuerpo: aquí
+    ``612345678.00000001`` llega como ``612345678.0``.
     """
     if not isinstance(funcion, dict):
         return funcion, 0
     argumentos = funcion.get("arguments")
     if isinstance(argumentos, dict | list):
-        crudo = json.dumps(argumentos, ensure_ascii=False)
-        texto, total = _mask_arguments(crudo)
+        texto, total = _mask_arguments(json.dumps(argumentos, ensure_ascii=False))
         if total:
-            argumentos = json.loads(texto) if _codificable(crudo) else texto
+            argumentos = json.loads(texto)
     elif isinstance(argumentos, str):
         argumentos, total = _mask_arguments(argumentos)
     else:

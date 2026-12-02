@@ -207,6 +207,23 @@ async def test_un_chat_cacheable_con_un_surrogate_suelto_se_reenvia_y_se_cachea(
     assert ruta.call_count == 1
 
 
+async def test_mask_unos_arguments_objeto_con_pii_y_surrogate_llegan_como_objeto(client, clave):
+    """Era la excepción del enmascarado: salían como JSON en texto para poder reenviarse."""
+    argumentos = {"to": "ana@example.com", "texto": MEDIO_EMOJI}
+    llamada = {"type": "function", "function": {"name": "enviar", "arguments": argumentos}}
+    payload = {"model": "fast", "messages": _con_llamada(llamada), "max_tokens": 16}
+    with respx.mock(assert_all_called=True) as mock:
+        ruta = mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=chat_response())
+        )
+        r = await client.post(
+            "/v1/chat/completions", content=json.dumps(payload), headers=_headers(clave)
+        )
+    assert r.status_code == 200
+    reenviados = _reenviado(ruta)["messages"][1]["tool_calls"][0]["function"]["arguments"]
+    assert reenviados == {"to": "[EMAIL]", "texto": MEDIO_EMOJI}
+
+
 async def test_sin_surrogates_lo_que_no_es_ascii_se_reenvia_sin_escapar(client, clave):
     """Los escapes ASCII son solo el recurso para lo que UTF-8 no codifica."""
     texto = "¿Qué tal el año? 😀 日本語"
