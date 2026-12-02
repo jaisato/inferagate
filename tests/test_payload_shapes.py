@@ -183,6 +183,30 @@ async def test_embeddings_con_un_surrogate_suelto_se_reenvia_al_backend(
     assert _reenviado(ruta) == {"model": "model-emb", "input": entrada}
 
 
+async def test_un_chat_cacheable_con_un_surrogate_suelto_se_reenvia_y_se_cachea(client, clave):
+    """La clave de la caché exacta también codificaba el prompt en UTF-8: con temperatura
+    baja el 500 llegaba antes de llamar al backend."""
+    payload = {
+        "model": "fast",
+        "messages": [{"role": "user", "content": MEDIO_EMOJI}],
+        "max_tokens": 16,
+        "temperature": 0,
+    }
+    with respx.mock(assert_all_called=True) as mock:
+        ruta = mock.post("http://backend-a.test/v1/chat/completions").mock(
+            return_value=Response(200, json=chat_response())
+        )
+        respuestas = [
+            await client.post(
+                "/v1/chat/completions", content=json.dumps(payload), headers=_headers(clave)
+            )
+            for _ in range(2)
+        ]
+    assert [r.status_code for r in respuestas] == [200, 200]
+    assert [r.headers["X-InferaGate-Cache"] for r in respuestas] == ["miss", "hit-exact"]
+    assert ruta.call_count == 1
+
+
 async def test_sin_surrogates_lo_que_no_es_ascii_se_reenvia_sin_escapar(client, clave):
     """Los escapes ASCII son solo el recurso para lo que UTF-8 no codifica."""
     texto = "¿Qué tal el año? 😀 日本語"
