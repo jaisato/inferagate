@@ -24,8 +24,16 @@ permissions: {}
 
 jobs:
   deploy:
-    # Tras docker.yml solo si publicó la imagen; a mano, siempre.
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    # Tras docker.yml solo si publicó la imagen; a mano, siempre. Se exige además que la
+    # ejecución de docker.yml venga de un push a este repositorio: `workflow_run` también se
+    # dispara cuando un workflow llamado `docker` termina en una PR desde un fork (con el
+    # código del fork y con los secretos de aquí), y en un repositorio público cualquiera
+    # podría provocar un despliegue.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository)
     permissions: {}
     uses: jaisato/.github/.github/workflows/deploy-vps.yml@main
     with:
