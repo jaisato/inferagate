@@ -3,6 +3,7 @@ de presupuesto y fila en la tabla usage (en threadpool, sin bloquear el loop).""
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 from collections.abc import Callable
@@ -394,7 +395,9 @@ class UsageRecorder:
             self.ledger.add_pending(auth.key_id, cost_eur)
         try:
             with CancelScope(shield=True):
-                await to_thread.run_sync(_insertar)
+                # anyio 4.17 tipa `*args: *PosArgsT`; mypy infiere mal un
+                # callback de aridad 0. partial deja un callable sin args extra.
+                await to_thread.run_sync(functools.partial(_insertar))
         finally:
             self.ledger.discard_pending(auth.key_id, cost_eur)
 

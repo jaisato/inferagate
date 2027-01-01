@@ -1092,7 +1092,11 @@ async def get_usage(request: Request):
     lectura = auth.budget_snapshot
     if lectura is None:
         lectura = await gw.budget.snapshot(auth.key_id)
-    resumen = await to_thread.run_sync(_consultar_resumen_uso, gw.session_factory, auth.key_id)
+    # anyio 4.17 tipa `*args: *PosArgsT`; mypy infiere mal un callback de
+    # aridad 2. partial enlaza los argumentos y deja un callable sin args extra.
+    resumen = await to_thread.run_sync(
+        functools.partial(_consultar_resumen_uso, gw.session_factory, auth.key_id)
+    )
     presupuesto = auth.budget_eur
     gastado = lectura.total_eur
     return {
